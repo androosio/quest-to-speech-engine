@@ -1,0 +1,131 @@
+<#
+Installs (or removes) the StyleTTS2 SAPI voices for testing. Run from an ADMIN PowerShell with WoW closed:
+
+  Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+  & "C:\Users\you\st2sapi_build\install.ps1"            # install / update
+  & "C:\Users\you\st2sapi_build\install.ps1" -Test      # time StyleTTS2 voices vs the Spoken Players human female
+  & "C:\Users\you\st2sapi_build\install.ps1" -Remove    # unregister and delete
+
+Copies out\ (engine DLL, onnxruntime, espeak-ng, model.onnx, models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
+registers the COM engine and one SAPI voice per styles\<model> folder: "StyleTTS2 <Model>" (token
+QuestToSpeech_st2_<model>). The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
+code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
+#>
+param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 50)
+$ErrorActionPreference = 'Stop'
+$Clsid  = '{6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}'
+$App    = 'C:\Program Files\StyleTTS2 Voices'
+$Src    = Join-Path $PSScriptRoot 'out'
+$Tokens = 'HKLM:\SOFTWARE\Microsoft\Speech\Voices\Tokens'
+$ClsKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
+
+function Pretty($m) { (Get-Culture).TextInfo.ToTitleCase(($m -replace '_', ' ')) }
+
+if ($Test -and -not $Child) {
+    # Run the test in a child process: SAPI keeps the engine DLL loaded in whatever process speaks, which would block
+    # the next install from this window.
+    powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Test -Child
+    return
+}
+if ($Test) {
+    # Times StyleTTS2 voices against the Spoken Players (sherpa-onnx Piper) human female voice on the same lines.
+    # The first line includes loading the model; the next two are warm. In-game timings: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
+    Add-Type -AssemblyName System.Speech
+    $lines = @('{sp:0}Take the road east through the forest until you reach the bridge.',
+               '{sp:0}Have you spoken to the captain yet? He has been waiting for you since dawn.',
+               '{sp:0}Be careful out there, friend.')
+    $voices = (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | Where-Object {
+        $_.VoiceInfo.Name -like 'StyleTTS2 *' -or $_.VoiceInfo.Id -eq 'QuestToSpeech_human_female' }
+    foreach ($v in $voices) {
+        $s = New-Object System.Speech.Synthesis.SpeechSynthesizer   # fresh synthesizer per voice
+        $s.SetOutputToNull()                                        # time synthesis only, not playback
+        Write-Host "$($v.VoiceInfo.Name)  [$($v.VoiceInfo.Id)]"
+        $s.SelectVoice($v.VoiceInfo.Name)
+        $i = 0
+        foreach ($l in $lines) {
+            $t = [Diagnostics.Stopwatch]::StartNew(); $s.Speak($l)
+            Write-Host ("  {0}: {1:N2} s" -f $(if ($i++ -eq 0) { 'first line (with load)' } else { 'warm line' }), $t.Elapsed.TotalSeconds)
+        }
+        $s.Dispose()
+    }
+    return
+}
+
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin) { throw 'Run this from an administrator PowerShell.' }
+if (Get-Process Wow -ErrorAction SilentlyContinue) { throw 'Close WoW first (it keeps the engine DLL loaded).' }
+
+Get-ChildItem $Tokens | Where-Object { $_.PSChildName -like 'QuestToSpeech_st2_*' } | ForEach-Object { Remove-Item $_.PSPath -Recurse -Force }
+if (Test-Path $ClsKey) { Remove-Item $ClsKey -Recurse -Force }
+$CertSubject = 'CN=StyleTTS2 Voices test engine (local, this PC only)'
+function Remove-OurCertificates {
+    foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher', 'Cert:\CurrentUser\My') {
+        Get-ChildItem $store | Where-Object { $_.Subject -eq $CertSubject } | ForEach-Object {
+            Remove-Item $_.PSPath -DeleteKey -ErrorAction SilentlyContinue
+            if (Test-Path $_.PSPath) { Remove-Item $_.PSPath }
+        }
+    }
+}
+if ($Remove) {
+    Remove-OurCertificates
+    if (Test-Path $App) { Remove-Item $App -Recurse -Force }
+    Write-Host 'StyleTTS2 voices removed.'
+    return
+}
+
+if (-not (Test-Path (Join-Path $Src 'st2sapi.dll'))) { throw "no build at $Src" }
+New-Item -ItemType Directory -Force $App | Out-Null
+Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav'
+
+# WoW only loads signed voice engines (and signed DLLs they load: libespeak-ng.dll; onnxruntime is Microsoft's).
+# As Spoken Players' Sign-Engine.ps1: a fresh self-signed code-signing certificate, trusted on this PC (Trusted Root
+# and Trusted Publishers), signs every DLL here that has no valid signature; then its private key is deleted, so it
+# can sign nothing else, ever. -Remove takes the certificates out again.
+Remove-OurCertificates
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -CertStoreLocation 'Cert:\CurrentUser\My' `
+    -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10)
+$cer = Join-Path $env:TEMP 'st2_engine.cer'
+Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') { Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null }
+foreach ($f in Get-ChildItem $App -Filter *.dll) {
+    if ((Get-AuthenticodeSignature $f.FullName).Status -ne 'Valid') {
+        $sig = Set-AuthenticodeSignature -FilePath $f.FullName -Certificate $cert -HashAlgorithm SHA256
+        Write-Host "signed $($f.Name): $($sig.Status)"
+    } else { Write-Host "$($f.Name): already signed" }
+}
+Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+Remove-Item $cer
+
+$dll = Join-Path $App 'st2sapi.dll'
+New-Item -Path "$ClsKey\InprocServer32" -Force | Out-Null
+Set-ItemProperty $ClsKey '(default)' 'StyleTTS2 SAPI engine'
+Set-ItemProperty "$ClsKey\InprocServer32" '(default)' $dll
+Set-ItemProperty "$ClsKey\InprocServer32" 'ThreadingModel' 'Both'
+
+foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory) {
+    $m = $d.Name; $name = "StyleTTS2 $(Pretty $m)"; $key = "$Tokens\QuestToSpeech_st2_$m"
+    $gender = if ($m -like '*_female') { 'Female' } else { 'Male' }
+    New-Item -Path "$key\Attributes" -Force | Out-Null
+    Set-ItemProperty $key '(default)' $name
+    Set-ItemProperty $key '409' $name
+    Set-ItemProperty $key 'CLSID' $Clsid
+    # A voice's own model (models\<model>.onnx, e.g. a fine-tune) wins over the shared model.onnx;
+    # styles\<model>\espeak.txt names its espeak accent (en-029 for trolls), default en-us.
+    # (models\<model>.front.onnx + .gen.onnx alone = a streaming-only model: the engine looks for them beside ModelPath)
+    $own = Join-Path $App "models\$m.onnx"
+    $ownStream = Join-Path $App "models\$m.front.onnx"
+    Set-ItemProperty $key 'ModelPath' $(if ((Test-Path $own) -or (Test-Path $ownStream)) { $own } else { Join-Path $App 'model.onnx' })
+    $esp = Join-Path $d.FullName 'espeak.txt'
+    Set-ItemProperty $key 'EspeakVoice' $(if (Test-Path $esp) { (Get-Content $esp -First 1).Trim() } else { 'en-us' })
+    Set-ItemProperty $key 'StyleDir' $d.FullName
+    Set-ItemProperty $key 'DataDir' $App
+    New-ItemProperty $key 'Threads' -Value $Threads -PropertyType DWord -Force | Out-Null
+    New-ItemProperty $key 'ShoutBlend' -Value $ShoutBlend -PropertyType DWord -Force | Out-Null
+    Set-ItemProperty "$key\Attributes" 'Name' $name
+    Set-ItemProperty "$key\Attributes" 'Gender' $gender
+    Set-ItemProperty "$key\Attributes" 'Age' 'Adult'
+    Set-ItemProperty "$key\Attributes" 'Language' '409'
+    Set-ItemProperty "$key\Attributes" 'Vendor' 'StyleTTS2 test'
+    Write-Host "registered $name"
+}
+Write-Host "Installed to $App. Test outside WoW:  & `"$PSCommandPath`" -Test"

@@ -1,0 +1,408 @@
+// SAPI 5 text-to-speech engine for StyleTTS2 voices (in-process COM DLL, x64). WoW's C_VoiceChat.SpeakText
+// reaches it through SAPI like the Spoken Players engine: one voice token per model, the speaker chosen by a
+// "{sp:N}" code at the start of the text (the Quest To Speech addon's protocol), SAPI <silence> tags honoured.
+//
+// Voice token values (HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\<token>), written by install.ps1:
+//   CLSID      this engine's CLSID
+//   ModelPath  full path of the .onnx model
+//   StyleDir   folder with <speaker>_calm.bin (and optional <speaker>_shout.bin), float32[256] each
+//   DataDir    folder holding libespeak-ng.dll and espeak-ng-data\ (the engine DLL's folder by default)
+//   Threads    onnxruntime threads (DWORD; 0 or absent = physical cores - 2, clamped to 2..8: leaves cores for WoW)
+//   EspeakVoice espeak-ng voice for the phonemes (default en-us; en-029 for trolls, as the model was trained)
+//   Streaming  1 = stream sentences in chunks when <model>.front/.gen.onnx exist (DWORD, default 0: WoW renders a whole
+//              utterance before playing it, so chunking only adds overlap work there; whole-sentence is fastest)
+//   ShoutBlend 0-100: how much of the shout style a sentence ending in "!" gets (DWORD, default 0)
+// Errors and timings go to %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log: one "voice" line per voice object (ready time, process memory) and one
+// "line" line per Speak (time to first audio, synthesis time vs audio length).
+//
+// Control codes at the start of the text (the addon's protocol): {sp:N} speaker; {trim} drop the model's ~0.2 s of
+// leading silence from the first sentence (the start of a line); {pre} prefetch: synthesise the text's sentences in
+// the background into a cache and return at once with no audio. WoW renders a whole utterance before it plays any of
+// it, so a line's later pieces are only quick if their audio is already cached when WoW asks for them.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <sapi.h>
+#include <sapiddk.h>
+#include <psapi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <set>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "st2core.h"
+
+// {6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}
+static const CLSID CLSID_St2Engine = {0x6b0e7e21, 0x5c3f, 0x4d8a, {0x9f, 0x0b, 0x2a, 0x4c, 0x1e, 0x9d, 0x7b, 0x31}};
+static HMODULE g_module = nullptr;
+static std::atomic<long> g_objects{0}, g_locks{0};
+
+static std::string ModuleDir() {
+  char p[MAX_PATH]; GetModuleFileNameA(g_module, p, MAX_PATH);
+  std::string s(p); return s.substr(0, s.find_last_of("\\/"));
+}
+// Log file: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log (the model cache's folder), else %TEMP%\st2sapi.log.
+static void Log(const std::string& msg) {
+  char buf[MAX_PATH]; std::string paths[2];
+  DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+  if (n && n < MAX_PATH) { std::string d = std::string(buf) + "\\StyleTTS2 Voices"; CreateDirectoryA(d.c_str(), nullptr); paths[0] = d + "\\st2sapi.log"; }
+  if (GetTempPathA(MAX_PATH, buf)) paths[1] = std::string(buf) + "st2sapi.log";
+  for (auto& p : paths) {
+    if (p.empty()) continue;
+    FILE* f = fopen(p.c_str(), "a");
+    if (!f) continue;
+    SYSTEMTIME t; GetLocalTime(&t);
+    char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    const char* base = strrchr(exe, '\\');
+    fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d [%s %lu] %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+            base ? base + 1 : exe, GetCurrentProcessId(), msg.c_str());
+    fclose(f);
+    return;
+  }
+}
+static double Secs(std::chrono::steady_clock::time_point a) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+}
+static double ProcessMB() {
+  PROCESS_MEMORY_COUNTERS pmc{}; pmc.cb = sizeof(pmc);
+  return K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) ? pmc.WorkingSetSize / 1048576.0 : -1;
+}
+static std::string Fmt(const char* f, ...) {
+  char b[512]; va_list a; va_start(a, f); vsnprintf(b, sizeof(b), f, a); va_end(a); return b;
+}
+// Physical cores - 2 (WoW keeps its own main and render threads busy), clamped to 2..8 (more gained little in tests).
+static int AutoThreads() {
+  DWORD len = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+  std::vector<char> buf(len);
+  int cores = 0;
+  if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len))
+    for (DWORD off = 0; off < len; cores++) off += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off))->Size;
+  if (!cores) cores = 4;
+  return std::max(2, std::min(8, cores - 2));
+}
+static double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static std::string Utf8(const wchar_t* w, size_t n) {
+  if (!n) return {};
+  int len = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, nullptr, 0, nullptr, nullptr);
+  std::string s(len, '\0'); WideCharToMultiByte(CP_UTF8, 0, w, (int)n, &s[0], len, nullptr, nullptr); return s;
+}
+static std::string TokenString(ISpObjectToken* tok, const wchar_t* name, const std::string& def) {
+  wchar_t* v = nullptr;
+  if (FAILED(tok->GetStringValue(name, &v)) || !v) return def;
+  std::string s = Utf8(v, wcslen(v)); CoTaskMemFree(v); return s;
+}
+static DWORD TokenDword(ISpObjectToken* tok, const wchar_t* name, DWORD def) {
+  DWORD v; return SUCCEEDED(tok->GetDWORD(name, &v)) ? v : def;
+}
+
+// One unit of output, in order: a sentence to synthesise, or silence.
+struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volume = 1.f; int silenceMs = 0; };
+
+// Synthesise-ahead: a detached worker renders pieces in order while Speak writes the finished ones, so a PC only
+// has to keep up with real time; an abort returns at once (the worker drops the rest after its current sentence).
+// Prefetch cache: sentences synthesised in the background ({pre} requests), keyed by model|speaker|speed|text. A live
+// request takes a cached sentence at once, waits for one in progress, or takes a queued one over. The worker starts a
+// job only when no live request is synthesising (and not within 100 ms of a prefetch request, so the line's first
+// piece, sent just after it, gets the CPU first).
+struct PrefetchCache {
+  struct Job { std::shared_ptr<st2::Engine> eng; std::string key, text, voice; std::vector<float> style; float speed; };
+  std::mutex m; std::condition_variable cv;
+  std::deque<Job> queue;
+  std::map<std::string, std::vector<float>> done;
+  std::deque<std::string> order;  // insertion order of done, for the size cap
+  std::set<std::string> running;
+  int live = 0;
+  double notBefore = 0;
+  bool started = false;
+  static constexpr size_t kMax = 64;
+};
+static PrefetchCache g_pre;
+static double NowSec2() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static void PrefetchWorker() {
+  for (;;) {
+    PrefetchCache::Job job;
+    {
+      std::unique_lock<std::mutex> lk(g_pre.m);
+      for (;;) {
+        if (!g_pre.queue.empty() && g_pre.live == 0 && NowSec2() >= g_pre.notBefore) break;
+        g_pre.cv.wait_for(lk, std::chrono::milliseconds(20));
+      }
+      job = std::move(g_pre.queue.front()); g_pre.queue.pop_front();
+      g_pre.running.insert(job.key);
+    }
+    std::vector<float> pcm; std::string err;
+    job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice);
+    std::lock_guard<std::mutex> lk(g_pre.m);
+    g_pre.running.erase(job.key);
+    g_pre.done[job.key] = std::move(pcm); g_pre.order.push_back(job.key);
+    while (g_pre.order.size() > PrefetchCache::kMax) { g_pre.done.erase(g_pre.order.front()); g_pre.order.pop_front(); }
+    g_pre.cv.notify_all();
+  }
+}
+
+struct Pipeline {
+  std::mutex m; std::condition_variable cv;
+  std::deque<std::vector<float>> done;
+  std::deque<double> holdUntil;  // per chunk in done: steady-clock seconds before which it must not start (0 = none)
+  bool finished = false, failed = false; std::atomic<bool> abort{false};
+};
+
+class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
+ public:
+  St2Engine() { g_objects++; }
+  virtual ~St2Engine() { if (token_) token_->Release(); g_objects--; }
+
+  // IUnknown
+  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ISpTTSEngine)) *ppv = static_cast<ISpTTSEngine*>(this);
+    else if (riid == __uuidof(ISpObjectWithToken)) *ppv = static_cast<ISpObjectWithToken*>(this);
+    else { *ppv = nullptr; return E_NOINTERFACE; }
+    AddRef(); return S_OK;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() override { ULONG r = --refs_; if (!r) delete this; return r; }
+
+  // ISpObjectWithToken
+  STDMETHODIMP SetObjectToken(ISpObjectToken* tok) override {
+    if (!tok) return E_INVALIDARG;
+    if (token_) token_->Release();
+    token_ = tok; token_->AddRef();
+    std::string dir = ModuleDir(), err;
+    std::string data = TokenString(tok, L"DataDir", dir), model = TokenString(tok, L"ModelPath", dir + "\\model.onnx");
+    styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
+    voice_ = TokenString(tok, L"EspeakVoice", "en-us");
+    bool streaming = TokenDword(tok, L"Streaming", 0) != 0;
+    shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
+    int threads = (int)TokenDword(tok, L"Threads", 0);
+    if (threads <= 0) threads = AutoThreads();
+    auto t0 = std::chrono::steady_clock::now();
+    if (!st2::InitRuntime(dir, &err) || !st2::InitEspeak(data, &err) || !(engine_ = st2::GetSharedEngine(model, threads, &err, &loadNote_, streaming))) {
+      Log("SetObjectToken: " + err); return E_FAIL;
+    }
+    model_ = model.substr(model.find_last_of("\\/") + 1);
+    double dt = Secs(t0);
+    Log(Fmt("voice %s ready in %.2fs (%s, %s, %d threads), process memory %.0f MB", model_.c_str(), dt,
+            dt > 0.3 ? ("model loaded: " + loadNote_).c_str() : "model already loaded", engine_->Streaming() ? "streaming" : "whole sentence", threads, ProcessMB()));
+    return S_OK;
+  }
+  STDMETHODIMP GetObjectToken(ISpObjectToken** tok) override {
+    if (!tok) return E_POINTER;
+    *tok = token_; if (token_) token_->AddRef(); return token_ ? S_OK : S_FALSE;
+  }
+
+  // ISpTTSEngine
+  STDMETHODIMP GetOutputFormat(const GUID*, const WAVEFORMATEX*, GUID* fmtId, WAVEFORMATEX** wfx) override {
+    if (!fmtId || !wfx) return E_POINTER;
+    *fmtId = SPDFID_WaveFormatEx;
+    auto* w = (WAVEFORMATEX*)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
+    if (!w) return E_OUTOFMEMORY;
+    w->wFormatTag = WAVE_FORMAT_PCM; w->nChannels = 1; w->nSamplesPerSec = st2::kSampleRate; w->wBitsPerSample = 16;
+    w->nBlockAlign = 2; w->nAvgBytesPerSec = st2::kSampleRate * 2; w->cbSize = 0;
+    *wfx = w; return S_OK;
+  }
+
+  STDMETHODIMP Speak(DWORD, REFGUID, const WAVEFORMATEX*, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) override {
+    if (!engine_) return E_FAIL;
+    auto tStart = std::chrono::steady_clock::now();
+    long rate = 0; USHORT vol = 100;
+    site->GetRate(&rate); site->GetVolume(&vol);
+    // Gather pieces: text fragments split into sentences, silences kept in place. The first "{sp:N}" sets the speaker.
+    std::vector<Piece> pieces; int speaker = 0; bool speakerSeen = false, prefetch = false, trimCode = false;
+    for (const SPVTEXTFRAG* f = frags; f; f = f->pNext) {
+      float speed = (float)std::pow(3.0, std::max(-10L, std::min(10L, rate + f->State.RateAdj)) / 10.0);
+      speed = std::max(0.5f, std::min(2.5f, speed));
+      float volume = vol / 100.f * f->State.Volume / 100.f;
+      if (f->State.eAction == SPVA_Silence) { Piece p; p.silenceMs = (int)f->State.SilenceMSecs; pieces.push_back(p); continue; }
+      if (f->State.eAction != SPVA_Speak && f->State.eAction != SPVA_Pronounce && f->State.eAction != SPVA_SpellOut) continue;
+      std::string text = Utf8(f->pTextStart, f->ulTextLen);
+      if (!speakerSeen) {
+        size_t a = text.find("{sp:");
+        if (a != std::string::npos) {
+          size_t b = text.find('}', a);
+          if (b != std::string::npos) { speaker = atoi(text.c_str() + a + 4); text.erase(a, b - a + 1); speakerSeen = true; }
+        }
+        size_t c;
+        if ((c = text.find("{pre}")) != std::string::npos) { prefetch = true; text.erase(c, 5); }
+        if ((c = text.find("{trim}")) != std::string::npos) { trimCode = true; text.erase(c, 6); }
+      }
+      for (auto& s : st2::SplitSentences(text)) { Piece p; p.text = s; p.speed = speed; p.volume = volume; pieces.push_back(p); }
+    }
+    for (auto& p : pieces) p.speaker = speaker;
+    std::vector<float> calm, shout; std::string err;
+    if (!LoadSpeakerStyles(speaker, &calm, &shout, &err)) { Log("Speak: " + err); return E_FAIL; }
+
+    auto styleFor = [&](const Piece& p) {
+      std::vector<float> st = calm;
+      if (shoutBlend_ > 0 && !shout.empty() && !p.text.empty() && p.text.back() == '!')
+        for (int i = 0; i < st2::kStyleDim; i++) st[i] = (1 - shoutBlend_) * calm[i] + shoutBlend_ * shout[i];
+      return st;
+    };
+    auto keyFor = [&](const Piece& p) { return model_ + "|" + std::to_string(speaker) + "|" + std::to_string((int)(p.speed * 100)) + "|" + p.text; };
+    if (prefetch) {
+      std::lock_guard<std::mutex> lk(g_pre.m);
+      if (!g_pre.started) { std::thread(PrefetchWorker).detach(); g_pre.started = true; }
+      int n = 0;
+      for (const auto& p : pieces) {
+        if (p.silenceMs || p.text.empty()) continue;
+        std::string k = keyFor(p);
+        if (g_pre.done.count(k) || g_pre.running.count(k)) continue;
+        bool queued = false;
+        for (const auto& j : g_pre.queue) if (j.key == k) { queued = true; break; }
+        if (queued) continue;
+        g_pre.queue.push_back({engine_, k, p.text, voice_, styleFor(p), p.speed}); n++;
+      }
+      g_pre.notBefore = NowSec2() + 0.1;
+      g_pre.cv.notify_all();
+      Log(Fmt("prefetch %s sp:%d: %d sentences queued", model_.c_str(), speaker, n));
+      return S_OK;
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live++;  // the prefetch worker waits while a line is synthesising
+    }
+    std::vector<std::string> keys; std::vector<std::vector<float>> styles;
+    for (const auto& p : pieces) { keys.push_back(keyFor(p)); styles.push_back(styleFor(p)); }
+
+    size_t chars = 0; for (auto& p : pieces) chars += p.text.size();
+    auto pl = std::make_shared<Pipeline>();
+    auto engine = engine_; std::string voice = voice_;
+    std::thread([pl, pieces, engine, voice, keys, styles, trimCode]() {
+      bool first = true;
+      for (size_t pi = 0; pi < pieces.size(); pi++) {
+        const auto& p = pieces[pi];
+        if (pl->abort) break;
+        std::string e;
+        auto push = [&pl](std::vector<float>&& pcm, double holdUntil = 0) {
+          std::lock_guard<std::mutex> lk(pl->m); pl->done.push_back(std::move(pcm)); pl->holdUntil.push_back(holdUntil); pl->cv.notify_all();
+        };
+        if (p.silenceMs) { push(std::vector<float>((size_t)st2::kSampleRate * p.silenceMs / 1000, 0.f)); continue; }
+        bool trim = first && trimCode;  // {trim}: the line's first sentence; its leading silence is pure waiting
+        // Prefetched? Take it, wait for it if it is being made, or take a queued job over.
+        std::vector<float> cached; bool have = false;
+        if (!trim) {
+          std::unique_lock<std::mutex> lk(g_pre.m);
+          while (g_pre.running.count(keys[pi])) g_pre.cv.wait_for(lk, std::chrono::milliseconds(10));
+          auto it = g_pre.done.find(keys[pi]);
+          if (it != g_pre.done.end()) { cached = it->second; have = true; }
+          for (auto q = g_pre.queue.begin(); q != g_pre.queue.end(); ++q) if (q->key == keys[pi]) { g_pre.queue.erase(q); break; }
+        }
+        if (have) {
+          for (auto& v : cached) v *= p.volume;
+          push(std::move(cached));
+          first = false;
+          continue;
+        }
+        bool ok = engine->Synthesize(p.text, styles[pi], p.speed, [&](const float* x, size_t n, double hold) {
+          std::vector<float> c(x, x + n);
+          for (auto& v : c) v *= p.volume;
+          push(std::move(c), hold > 0 && first ? NowSec() + hold : 0);
+          first = false;
+          return !pl->abort.load();
+        }, &e, voice, trim);
+        if (!ok) { Log("Synthesize: " + e); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; break; }
+      }
+      { std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live--; g_pre.cv.notify_all(); }
+      std::lock_guard<std::mutex> lk(pl->m); pl->finished = true; pl->cv.notify_all();
+    }).detach();
+
+    std::vector<int16_t> buf;
+    double firstAudio = -1; size_t samples = 0; bool aborted = false;
+    auto logLine = [&]() {
+      Log(Fmt("line %s sp:%d %zu chars: first speech %.2fs, done %.2fs for %.1fs audio%s", model_.c_str(), speaker, chars,
+              firstAudio, Secs(tStart), samples / (double)st2::kSampleRate, aborted ? " (stopped early)" : ""));
+    };
+    for (;;) {
+      std::vector<float> pcm;
+      {
+        std::unique_lock<std::mutex> lk(pl->m);
+        while (pl->done.empty() && !pl->finished) {
+          pl->cv.wait_for(lk, std::chrono::milliseconds(50));
+          if (site->GetActions() & SPVES_ABORT) { pl->abort = true; aborted = true; logLine(); return S_OK; }
+        }
+        if (pl->done.empty()) break;
+        pcm = std::move(pl->done.front()); pl->done.pop_front();
+        double until = pl->holdUntil.front(); pl->holdUntil.pop_front();
+        while (NowSec() < until && !pl->finished) {  // anti-gap hold before the first sentence (see st2::ChunkFn)
+          pl->cv.wait_for(lk, std::chrono::milliseconds(10));
+          if (site->GetActions() & SPVES_ABORT) { pl->abort = true; aborted = true; logLine(); return S_OK; }
+        }
+      }
+      // first speech, not a SAPI <silence> piece (all zeros; the addon starts each line with a 0 ms one)
+      if (firstAudio < 0 && std::any_of(pcm.begin(), pcm.end(), [](float x) { return x != 0.f; })) firstAudio = Secs(tStart);
+      samples += pcm.size();
+      buf.resize(pcm.size());
+      for (size_t i = 0; i < pcm.size(); i++) buf[i] = (int16_t)(std::max(-1.f, std::min(1.f, pcm[i])) * 32767.f);
+      // Write in ~100 ms chunks so an abort is noticed quickly.
+      for (size_t off = 0; off < buf.size(); off += st2::kSampleRate / 10) {
+        if (site->GetActions() & SPVES_ABORT) { pl->abort = true; aborted = true; logLine(); return S_OK; }
+        ULONG n = (ULONG)std::min<size_t>(st2::kSampleRate / 10, buf.size() - off) * 2, written = 0;
+        if (FAILED(site->Write(buf.data() + off, n, &written))) { pl->abort = true; return S_OK; }
+      }
+    }
+    logLine();
+    return S_OK;
+  }
+
+ private:
+  bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::string* err) {
+    std::string base = styleDir_ + "\\" + std::to_string(speaker);
+    if (!st2::LoadStyle(base + "_calm.bin", calm, err)) {
+      if (speaker == 0 || !st2::LoadStyle(styleDir_ + "\\0_calm.bin", calm, err)) return false;  // unknown speaker: 0
+      base = styleDir_ + "\\0";
+    }
+    std::string e2;
+    if (!st2::LoadStyle(base + "_shout.bin", shout, &e2)) shout->clear();
+    return true;
+  }
+  std::atomic<ULONG> refs_{1};
+  ISpObjectToken* token_ = nullptr;
+  std::shared_ptr<st2::Engine> engine_;
+  std::string styleDir_, voice_ = "en-us", model_, loadNote_;
+  float shoutBlend_ = 0.f;
+};
+
+class Factory : public IClassFactory {
+ public:
+  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (riid == IID_IUnknown || riid == IID_IClassFactory) { *ppv = this; AddRef(); return S_OK; }
+    *ppv = nullptr; return E_NOINTERFACE;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+  STDMETHODIMP_(ULONG) Release() override { return 1; }
+  STDMETHODIMP CreateInstance(IUnknown* outer, REFIID riid, void** ppv) override {
+    if (outer) return CLASS_E_NOAGGREGATION;
+    auto* e = new (std::nothrow) St2Engine();
+    if (!e) return E_OUTOFMEMORY;
+    HRESULT hr = e->QueryInterface(riid, ppv); e->Release(); return hr;
+  }
+  STDMETHODIMP LockServer(BOOL lock) override { lock ? g_locks++ : g_locks--; return S_OK; }
+};
+static Factory g_factory;
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
+  if (reason == DLL_PROCESS_ATTACH) { g_module = h; DisableThreadLibraryCalls(h); }
+  return TRUE;
+}
+STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
+  if (clsid != CLSID_St2Engine) return CLASS_E_CLASSNOTAVAILABLE;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true)) Log("engine DLL loaded, creating voice");
+  return g_factory.QueryInterface(riid, ppv);
+}
+// Never unload: the shared model and detached synthesis threads live for the process.
+STDAPI DllCanUnloadNow() { return S_FALSE; }
+// Registration (COM class + voice tokens) is done by install.ps1, not regsvr32.
+STDAPI DllRegisterServer() { return S_OK; }
+STDAPI DllUnregisterServer() { return S_OK; }
