@@ -1,0 +1,70 @@
+// Test CLI for the StyleTTS2 core (no SAPI): st2say <espeak_dir> <model.onnx> <style.bin> <out.wav> "text" [threads]
+//   st2say --phonemes <espeak_dir> "text"     prints the phonemes and token ids (to compare with Python)
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include "st2core.h"
+
+static void WriteWav(const std::string& path, const std::vector<float>& pcm) {
+  std::ofstream f(path, std::ios::binary);
+  uint32_t n = (uint32_t)pcm.size(), dataBytes = n * 2, rate = st2::kSampleRate, byteRate = rate * 2;
+  uint16_t fmt = 1, ch = 1, align = 2, bits = 16;
+  uint32_t riff = 36 + dataBytes, fmtLen = 16;
+  f.write("RIFF", 4); f.write((char*)&riff, 4); f.write("WAVEfmt ", 8); f.write((char*)&fmtLen, 4);
+  f.write((char*)&fmt, 2); f.write((char*)&ch, 2); f.write((char*)&rate, 4); f.write((char*)&byteRate, 4);
+  f.write((char*)&align, 2); f.write((char*)&bits, 2); f.write("data", 4); f.write((char*)&dataBytes, 4);
+  for (float x : pcm) { int16_t s = (int16_t)(std::max(-1.f, std::min(1.f, x)) * 32767); f.write((char*)&s, 2); }
+}
+
+int main(int argc, char** argv) {
+  std::string err;
+  if (argc >= 4 && !strcmp(argv[1], "--phonemes")) {
+    if (!st2::InitEspeak(argv[2], &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    for (const auto& s : st2::SplitSentences(argv[3])) {
+      std::string p = st2::Phonemize(s);
+      printf("%s\n", p.c_str());
+      for (auto id : st2::Tokenize(p)) printf("%lld ", (long long)id);
+      printf("\n");
+    }
+    return 0;
+  }
+  if (argc < 6) { fprintf(stderr, "usage: st2say <espeak_dir> <model.onnx> <style.bin> <out.wav> \"text\" [threads] [espeak_voice]\n"); return 2; }
+  int threads = argc > 6 ? atoi(argv[6]) : 4;
+  if (!st2::InitEspeak(argv[1], &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  std::string exe = argv[0], exeDir = exe.find_last_of("\\/") == std::string::npos ? "." : exe.substr(0, exe.find_last_of("\\/"));
+  if (!st2::InitRuntime(exeDir, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  auto t0 = std::chrono::steady_clock::now();
+  std::string note;
+  auto eng = st2::GetSharedEngine(argv[2], threads, &err, &note, getenv("ST2_STREAM") != nullptr);
+  if (!eng) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  printf("device: %s\n", note.c_str());
+  double load = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::vector<float> style, all, pcm;
+  if (!st2::LoadStyle(argv[3], &style, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  double syn = 0, first = -1;
+  std::vector<std::string> sents = st2::SplitSentences(argv[5]);
+  for (size_t si = 0; si < sents.size(); si++) {
+    const std::string& s = sents[si];
+    auto a = std::chrono::steady_clock::now();
+    double firstChunk = -1; pcm.clear();
+    double hold = 0;
+    bool ok = eng->Synthesize(s, style, 1.0f, [&](const float* x, size_t n, double h) {
+      if (firstChunk < 0) { firstChunk = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); hold = h; }
+      pcm.insert(pcm.end(), x, x + n); return true; }, &err, argc > 7 ? argv[7] : "en-us", getenv("ST2_TRIM") != nullptr && first < 0);
+    if (!ok) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    double dt = firstChunk + hold;  // time to first audio incl. the anti-gap hold (= whole sentence when not streaming)
+    if (first < 0) first = dt;
+    if (getenv("ST2_PER_SENTENCE")) printf("  first audio %5.2fs (front %.2fs, hold %.2fs)  %3zu chars  %4.1fs audio  %s\n", dt, eng->LastFrontSec(), hold, s.size(), pcm.size() / (double)st2::kSampleRate, s.c_str());
+    syn += dt;
+    all.insert(all.end(), pcm.begin(), pcm.end());
+    all.insert(all.end(), st2::kSampleRate / 8, 0.f);  // short pause between sentences
+  }
+  WriteWav(argv[4], all);
+  double audio = all.size() / (double)st2::kSampleRate;
+  printf("load %.2fs  first audio %.2fs  sum of first-audio times %.2fs for %.1fs audio\n", load, first, syn, audio);
+  return 0;
+}

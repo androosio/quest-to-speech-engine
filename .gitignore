@@ -1,0 +1,9 @@
+deps/
+build-linux/
+*.onnx
+*.ort
+*.obj
+*.exp
+*.lib
+*.wav
+stage_troll.sh
