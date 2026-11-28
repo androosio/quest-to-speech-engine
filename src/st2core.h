@@ -50,6 +50,9 @@ class Engine {
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
                   std::vector<float>* pcm, std::string* err, const std::string& voice = "en-us");
   bool Streaming() const { return streaming_; }
+  // Diagnostics (2026-11-28): with env ST2_PROFILE=<file prefix> set before Load, onnxruntime profiles every node; this
+  // writes the profile JSON and returns its path (empty when not profiling).
+  std::string EndProfiling();
   double LastFrontSec() const { return lastFrontSec_; }  // front-graph time of the last streamed sentence (diagnostics)
   // Share of the text-predicted (diffusion) style: alpha = timbre, beta = prosody. 0.3 / 0.7 = the renders the user liked.
   void SetMix(float alpha, float beta) { mixAlpha_ = alpha; mixBeta_ = beta; }
@@ -67,6 +70,7 @@ class Engine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
   bool hasNoise_ = false, hasMix_ = false, streaming_ = false;
+  bool hasDur_ = false;  // 2026-11-28: the graph also outputs per-token durations "dur" (models exported since then)
   double lastFrontSec_ = 0;
   float mixAlpha_ = 0.3f, mixBeta_ = 0.7f;
   std::mutex runMutex_;
@@ -79,8 +83,31 @@ namespace st2 {
 // st2ops.cpp: the fused-activation custom ops the "_rt" generator graphs use.
 void AddCustomOps(Ort::SessionOptions& so);
 
-// One shared engine per model path (the model is ~430 MB; SAPI creates an engine object per voice/instance).
+// One shared engine per model path (the model is ~410 MB on disk, ~650 MB loaded; SAPI creates an engine object per
+// voice/instance). Call it on every use: a cache hit is a map lookup that also marks the model as recently used.
+// *loaded (optional) is set to true when this call loaded the model (a first load or a reload after an eviction).
+// Unloading (2026-11-28): the cache keeps at most `maxLoaded` models and drops ones idle longer than `idleSec` (see
+// SetModelCachePolicy). The cap counts loads in progress, and room is made before a load starts, so a new model never
+// sits beside MaxModels others; loads past the cap wait. An evicted model's memory goes back when the last shared_ptr
+// to it drops (that thread runs the deleter, which also trims the glibc heap on Linux), so a caller that holds one (a
+// line being spoken) is never cut off. Eviction prefers models nobody holds. A model still held is put back rather than
+// loaded twice, and a request for a model whose destructor is still running waits for it, so a model is never in memory
+// twice.
 std::shared_ptr<Engine> GetSharedEngine(const std::string& modelPath, int threads, std::string* err, std::string* note = nullptr,
-                                        bool allowStreaming = true);
+                                        bool allowStreaming = true, bool* loaded = nullptr);
+// maxLoaded: models kept loaded, least recently used evicted first (0 = unlimited). idleSec: TrimModelCache unloads
+// models unused for longer than this (0 = never). Default: unlimited, never (the old behaviour).
+void SetModelCachePolicy(int maxLoaded, double idleSec);
+// Unloads the models idle longer than idleSec and not held by a running line or queued job (and any over a lowered
+// cap). Call it periodically.
+void TrimModelCache();
+// The models unloaded since the last call, for the log: "<model file> (<LRU|idle>, unused for <s>s)".
+std::vector<std::string> TakeEvictions();
+int LoadedModelCount();  // models in the cache
+int AliveModelCount();   // models still in memory (cached, evicted but held by a running line, or being destroyed)
+// This process's memory in MB: working set (RAM in use) and private bytes (Windows commit charge; Linux: resident
+// anonymous memory). -1 when unavailable.
+double ProcessWorkingSetMB();
+double ProcessPrivateMB();
 
 }  // namespace st2

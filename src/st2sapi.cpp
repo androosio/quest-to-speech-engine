@@ -12,8 +12,16 @@
 //   Streaming  1 = stream sentences in chunks when <model>.front/.gen.onnx exist (DWORD, default 0: WoW renders a whole
 //              utterance before playing it, so chunking only adds overlap work there; whole-sentence is fastest)
 //   ShoutBlend 0-100: how much of the shout style a sentence ending in "!" gets (DWORD, default 0)
+//   MaxModels  models kept loaded at once, least recently used unloaded first (DWORD; 0 = unlimited; absent or 0xFFFFFFFF =
+//              auto: a tenth of the PC's RAM / the model's estimated loaded size (max(200 MB, 1.25 x file size): c5 models
+//              are ~195 MB in WoW), at least 2 — as Spoken Players sizes its cache; 16 GB -> 8, 96 GB -> 48). A hard cap:
+//              room is made before a load starts (a model still speaking a line is freed when that line ends)
+//   IdleMinutes unload a model unused for this long (DWORD, default 15, 0 = never); checked every 30 s
+// Models are shared by every voice that names the same ModelPath, and loaded on demand: Speak reloads an unloaded model
+// (~1.2 s; the addon's silent "{sp:0}." preload ping on mouseover hides most of it). MaxModels and IdleMinutes are
+// process-wide; the last voice object created sets them (install.ps1 writes the same values to every token).
 // Errors and timings go to %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log: one "voice" line per voice object (ready time, process memory) and one
-// "line" line per Speak (time to first audio, synthesis time vs audio length).
+// "line" line per Speak (time to first audio, synthesis time vs audio length), and one line per model unload/reload.
 //
 // Control codes at the start of the text (the addon's protocol): {sp:N} speaker; {trim} drop the model's ~0.2 s of
 // leading silence from the first sentence (the start of a line); {pre} prefetch: synthesise the text's sentences in
@@ -35,6 +43,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <map>
 #include <string>
@@ -74,12 +83,40 @@ static void Log(const std::string& msg) {
 static double Secs(std::chrono::steady_clock::time_point a) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
 }
-static double ProcessMB() {
-  PROCESS_MEMORY_COUNTERS pmc{}; pmc.cb = sizeof(pmc);
-  return K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) ? pmc.WorkingSetSize / 1048576.0 : -1;
-}
+static double ProcessMB() { return st2::ProcessWorkingSetMB(); }
 static std::string Fmt(const char* f, ...) {
   char b[512]; va_list a; va_start(a, f); vsnprintf(b, sizeof(b), f, a); va_end(a); return b;
+}
+// One log line per model unloaded since the last call, with the process memory after it.
+static void LogEvictions() {
+  for (const auto& e : st2::TakeEvictions())
+    Log(Fmt("model %s unloaded, process memory %.0f MB (private %.0f MB), %d loaded, %d in memory", e.c_str(), ProcessMB(),
+            st2::ProcessPrivateMB(), st2::LoadedModelCount(), st2::AliveModelCount()));
+}
+// Idle unloading: one detached thread for the process, every 30 s (the DLL is never unloaded: DllCanUnloadNow).
+static void StartTrimThread() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    std::thread([] {
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+        st2::TrimModelCache();
+        LogEvictions();
+      }
+    }).detach();
+  });
+}
+// MaxModels "auto" (2026-11-28): a tenth of physical RAM divided by the model's estimated loaded size, at least 2.
+static int AutoMaxModels(const std::string& modelPath, double* ramGB) {
+  MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+  double ramMB = GlobalMemoryStatusEx(&ms) ? ms.ullTotalPhys / 1048576.0 : 8192.0;
+  *ramGB = ramMB / 1024.0;
+  double fileMB = 0;
+  WIN32_FILE_ATTRIBUTE_DATA fa;
+  if (GetFileAttributesExA(modelPath.c_str(), GetFileExInfoStandard, &fa))
+    fileMB = ((unsigned long long)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) / 1048576.0;
+  double perModelMB = std::max(200.0, 1.25 * fileMB);
+  return std::max(2, std::min(1000, (int)(ramMB / 10.0 / perModelMB)));
 }
 // Physical cores - 2 (WoW keeps its own main and render threads busy), clamped to 2..8 (more gained little in tests).
 static int AutoThreads() {
@@ -184,18 +221,35 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::string data = TokenString(tok, L"DataDir", dir), model = TokenString(tok, L"ModelPath", dir + "\\model.onnx");
     styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
     voice_ = TokenString(tok, L"EspeakVoice", "en-us");
-    bool streaming = TokenDword(tok, L"Streaming", 0) != 0;
+    streaming_ = TokenDword(tok, L"Streaming", 0) != 0;
     shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
-    int threads = (int)TokenDword(tok, L"Threads", 0);
-    if (threads <= 0) threads = AutoThreads();
+    threads_ = (int)TokenDword(tok, L"Threads", 0);
+    if (threads_ <= 0) threads_ = AutoThreads();
+    DWORD maxTok = TokenDword(tok, L"MaxModels", 0xFFFFFFFF);
+    double ramGB = 0;
+    int maxModels = maxTok == 0xFFFFFFFF ? AutoMaxModels(model, &ramGB) : (int)std::min<DWORD>(1000, maxTok);
+    std::string maxNote = maxModels == 0 ? std::string("no model limit")
+                        : Fmt("max %d models%s", maxModels, ramGB > 0 ? Fmt(" (auto, %.0f GB RAM)", ramGB).c_str() : "");
+    DWORD idleMin = std::min<DWORD>(100000, TokenDword(tok, L"IdleMinutes", 15));
+    st2::SetModelCachePolicy(maxModels, idleMin * 60.0);
+    StartTrimThread();
+    modelPath_ = model;
+    model_ = model.substr(model.find_last_of("\\/") + 1);
+    // Load the model now (the voice is usually created just before its first line), but keep no reference: Speak
+    // asks the cache for it each time, so an idle model can be unloaded while this voice object lives on.
     auto t0 = std::chrono::steady_clock::now();
-    if (!st2::InitRuntime(dir, &err) || !st2::InitEspeak(data, &err) || !(engine_ = st2::GetSharedEngine(model, threads, &err, &loadNote_, streaming))) {
+    bool loaded = false;
+    std::shared_ptr<st2::Engine> eng;
+    if (!st2::InitRuntime(dir, &err) || !st2::InitEspeak(data, &err) ||
+        !(eng = st2::GetSharedEngine(modelPath_, threads_, &err, &loadNote_, streaming_, &loaded))) {
       Log("SetObjectToken: " + err); return E_FAIL;
     }
-    model_ = model.substr(model.find_last_of("\\/") + 1);
     double dt = Secs(t0);
-    Log(Fmt("voice %s ready in %.2fs (%s, %s, %d threads), process memory %.0f MB", model_.c_str(), dt,
-            dt > 0.3 ? ("model loaded: " + loadNote_).c_str() : "model already loaded", engine_->Streaming() ? "streaming" : "whole sentence", threads, ProcessMB()));
+    Log(Fmt("voice %s ready in %.2fs (%s, %d threads, %s, idle unload %lu min), process memory %.0f MB", model_.c_str(), dt,
+            loaded ? ("model loaded: " + loadNote_).c_str() : (std::string("model already loaded, ") + (eng->Streaming() ? "streaming" : "whole sentence")).c_str(),
+            threads_, maxNote.c_str(), (unsigned long)idleMin, ProcessMB()));
+    eng.reset();
+    LogEvictions();  // a load over MaxModels unloaded the least recently used model
     return S_OK;
   }
   STDMETHODIMP GetObjectToken(ISpObjectToken** tok) override {
@@ -215,8 +269,10 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   }
 
   STDMETHODIMP Speak(DWORD, REFGUID, const WAVEFORMATEX*, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) override {
-    if (!engine_) return E_FAIL;
+    // The model first, before parsing: also for the addon's silent "{sp:0}." preload ping, so it reloads an unloaded model.
     auto tStart = std::chrono::steady_clock::now();
+    std::shared_ptr<st2::Engine> engine = Eng();
+    if (!engine) return E_FAIL;
     long rate = 0; USHORT vol = 100;
     site->GetRate(&rate); site->GetVolume(&vol);
     // Gather pieces: text fragments split into sentences, silences kept in place. The first "{sp:N}" sets the speaker.
@@ -262,7 +318,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         bool queued = false;
         for (const auto& j : g_pre.queue) if (j.key == k) { queued = true; break; }
         if (queued) continue;
-        g_pre.queue.push_back({engine_, k, p.text, voice_, styleFor(p), p.speed}); n++;
+        g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed}); n++;
       }
       g_pre.notBefore = NowSec2() + 0.1;
       g_pre.cv.notify_all();
@@ -277,7 +333,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
 
     size_t chars = 0; for (auto& p : pieces) chars += p.text.size();
     auto pl = std::make_shared<Pipeline>();
-    auto engine = engine_; std::string voice = voice_;
+    std::string voice = voice_;
     std::thread([pl, pieces, engine, voice, keys, styles, trimCode]() {
       bool first = true;
       for (size_t pi = 0; pi < pieces.size(); pi++) {
@@ -292,11 +348,12 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         // Prefetched? Take it, wait for it if it is being made, or take a queued job over.
         std::vector<float> cached; bool have = false;
         if (!trim) {
+          PrefetchCache::Job taken;  // declared before the lock: if it held a model's last reference, the model is freed after unlocking
           std::unique_lock<std::mutex> lk(g_pre.m);
           while (g_pre.running.count(keys[pi])) g_pre.cv.wait_for(lk, std::chrono::milliseconds(10));
           auto it = g_pre.done.find(keys[pi]);
           if (it != g_pre.done.end()) { cached = it->second; have = true; }
-          for (auto q = g_pre.queue.begin(); q != g_pre.queue.end(); ++q) if (q->key == keys[pi]) { g_pre.queue.erase(q); break; }
+          for (auto q = g_pre.queue.begin(); q != g_pre.queue.end(); ++q) if (q->key == keys[pi]) { taken = std::move(*q); g_pre.queue.erase(q); break; }
         }
         if (have) {
           for (auto& v : cached) v *= p.volume;
@@ -356,6 +413,22 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   }
 
  private:
+  // This voice's model from the shared cache (a map lookup; reloads it when it was unloaded). Callers keep the returned
+  // shared_ptr for as long as they use the engine, so an unload never frees a model mid-line.
+  std::shared_ptr<st2::Engine> Eng() {
+    if (modelPath_.empty()) return nullptr;
+    auto t0 = std::chrono::steady_clock::now();
+    bool loaded = false;
+    std::string err, note;
+    auto e = st2::GetSharedEngine(modelPath_, threads_, &err, &note, streaming_, &loaded);
+    if (!e) { Log("Speak: cannot load model " + model_ + ": " + err); return nullptr; }
+    if (loaded) {
+      Log(Fmt("model %s reloaded in %.2fs (%s), process memory %.0f MB (private %.0f MB), %d loaded", model_.c_str(), Secs(t0),
+              note.c_str(), ProcessMB(), st2::ProcessPrivateMB(), st2::LoadedModelCount()));
+      LogEvictions();
+    }
+    return e;
+  }
   bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::string* err) {
     std::string base = styleDir_ + "\\" + std::to_string(speaker);
     if (!st2::LoadStyle(base + "_calm.bin", calm, err)) {
@@ -368,8 +441,9 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   }
   std::atomic<ULONG> refs_{1};
   ISpObjectToken* token_ = nullptr;
-  std::shared_ptr<st2::Engine> engine_;
-  std::string styleDir_, voice_ = "en-us", model_, loadNote_;
+  std::string modelPath_, styleDir_, voice_ = "en-us", model_, loadNote_;
+  int threads_ = 0;
+  bool streaming_ = false;
   float shoutBlend_ = 0.f;
 };
 
@@ -401,7 +475,8 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
   if (!logged.exchange(true)) Log("engine DLL loaded, creating voice");
   return g_factory.QueryInterface(riid, ppv);
 }
-// Never unload: the shared model and detached synthesis threads live for the process.
+// Never unload the DLL: the model cache, the detached synthesis/prefetch/trim threads live for the process (models
+// themselves are unloaded by the cache: MaxModels, IdleMinutes).
 STDAPI DllCanUnloadNow() { return S_FALSE; }
 // Registration (COM class + voice tokens) is done by install.ps1, not regsvr32.
 STDAPI DllRegisterServer() { return S_OK; }

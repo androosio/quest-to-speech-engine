@@ -32,7 +32,8 @@ say so publicly:
 
 ## Before a release
 
-1. `LICENSE` (GPL-3.0) and the source for `src/`.
+1. `LICENSE` (GPL-3.0) and the source for `src/`: public at https://github.com/androosio/quest-to-speech-engine
+   (private until the release; make it public before or with the first binary release).
 2. `licenses/`: espeak-ng GPL-3.0, onnxruntime MIT + ThirdPartyNotices, StyleTTS2 MIT, LICENSE-BREEZE, NOTICE.
 3. The synthetic-voice notice in the installer, the addon description and the model card.
 4. Code signing: WoW only loads signed voice engines. `install.ps1` uses a throwaway self-signed certificate per

@@ -14,11 +14,19 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <condition_variable>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
+#else
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #endif
 
 // ---- minimal espeak-ng C API (speak_lib.h), loaded dynamically so the engine can locate libespeak-ng next to it ----
@@ -269,6 +277,14 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
   so.DisablePerSessionThreads();
   AddCustomOps(so);  // fused Snake/AdaIN ops (generator graphs made by styletts2/speed/runtime/fuse_*.py): exact, 25-35% faster
   so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+  so.SetLogSeverityLevel(3);  // fp16-stored models list their weights as graph inputs: one warning per weight otherwise
+  if (const char* prof = getenv("ST2_PROFILE")) {  // diagnostics only (st2say): per-node timings, see Engine::EndProfiling
+#ifdef _WIN32
+    so.EnableProfiling(Wide(prof).c_str());
+#else
+    so.EnableProfiling(prof);
+#endif
+  }
   std::string cache = OptimizedCachePath(path);
   if (!cache.empty() && FileExists(cache)) {
     std::ifstream f(cache, std::ios::binary | std::ios::ate);
@@ -335,6 +351,8 @@ bool Engine::Load(const std::string& modelPath, int threads, std::string* err, s
       if (n == "noise") hasNoise_ = true;
       if (n == "mix") hasMix_ = true;
     }
+    for (size_t i = 0; i < first->GetOutputCount(); i++)  // 2026-11-28: optional; older models keep the 50-sample end trim
+      if (std::string(first->GetOutputNameAllocated(i, a).get()) == "dur") hasDur_ = true;
     if (note) *note = std::string(streaming_ ? "streaming (front + generator)" : "whole sentence") + tm;
     return true;
   } catch (const std::exception& e) {
@@ -376,20 +394,54 @@ static size_t SpeechStart(const float* p, size_t n) {
   for (size_t i = 0; i < n; i++) if (std::fabs(p[i]) > kSpeechThreshold) return i > kPreRoll ? i - kPreRoll : 0;
   return std::string::npos;
 }
+// 2026-11-28: end-of-sentence pop. Some fine-tunes put a loud broadband burst (up to 1.6x the speech peak, ~50 ms) in the
+// frames of the sentence's FINAL PUNCTUATION token (phonemes "... bˈæk ." -> k=4, pause (space)=10, "."=2 frames); it starts
+// ~1 frame before that token. Same fix as the Python renderer (styletts2/render_ckpt.py infer(), owner confirmed by ear):
+// cut the audio at the end of the pause token minus up to 2 of its frames (at least 1 pause frame is kept), in place of the
+// 50-sample end trim. Needs the graph's "dur" output (per-token durations in frames of 600 samples, export_onnx.py).
+// Returns false (keep the old trim) when the last token is not one of .!?,;:… (the Python test is on the phoneme
+// string's last character; Tokenize keeps all of these, so testing the last token id is the same).
+struct EndCut { int64_t keep = 0, total = 0; };  // keep the first `keep` of `total` duration frames
+static bool FindEndCut(const std::vector<int64_t>& ids, const int64_t* dur, size_t T, EndCut* c) {
+  static const std::vector<int64_t> punct = [] {
+    std::vector<int64_t> v;
+    for (char32_t ch : std::u32string(U".!?,;:…")) v.push_back(Symbols().at(ch));
+    return v;
+  }();
+  if (!dur || T < 3 || T != ids.size() || std::find(punct.begin(), punct.end(), ids.back()) == punct.end()) return false;
+  int64_t sum = 0;
+  for (size_t i = 0; i + 1 < T; i++) sum += dur[i];
+  int64_t k = std::min<int64_t>(2, std::max<int64_t>(0, dur[T - 2] - 1));
+  c->keep = sum - k; c->total = sum + dur[T - 1];
+  return c->keep > 0 && c->total > 0;
+}
+
 static void FadeIn(float* p, size_t n) { for (size_t i = 0; i < n && i < kFadeIn; i++) p[i] *= (float)i / kFadeIn; }
 static void FadeOut(float* p, size_t n) {
   size_t m = std::min(n, kFadeOut);
   for (size_t i = 0; i < m; i++) p[n - m + i] *= (float)(m - 1 - i) / m;
 }
 
+// 2026-11-28: the CPU arena keeps its peak (and grows with line length) between lines; shrinking it after each run returns
+// that memory (fp32 ~100-170 MB per model, ~half of an fp16/int8 model's working set) at no measurable speed cost
+// (bench_fp16_2026-11-28.csv: RTF within noise at 4 and 8 threads). Not used per streaming generator chunk.
+static Ort::RunOptions ShrinkingRunOptions() {
+  Ort::RunOptions ro;
+  ro.AddConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+  return ro;
+}
+
 bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead) {
   FrontInputs f;
   MakeInputs(f, impl_->mem, ids, style, speed, hasMix_, mixAlpha_, mixBeta_, hasNoise_, rng_);
-  const char* outName = "wav";
-  auto out = impl_->whole->Run(Ort::RunOptions{nullptr}, f.names.data(), f.in.data(), f.in.size(), &outName, 1);
+  const char* outNames[2] = {"wav", "dur"};
+  auto out = impl_->whole->Run(ShrinkingRunOptions(), f.names.data(), f.in.data(), f.in.size(), outNames, hasDur_ ? 2 : 1);
   const float* w = out[0].GetTensorData<float>();
   size_t n = out[0].GetTensorTypeAndShapeInfo().GetElementCount();
-  if (n > kEndTrim) n -= kEndTrim;
+  EndCut ec;  // 2026-11-28: drop the final punctuation token's frames (the end-of-sentence pop), see FindEndCut
+  if (hasDur_ && FindEndCut(ids, out[1].GetTensorData<int64_t>(), out[1].GetTensorTypeAndShapeInfo().GetElementCount(), &ec))
+    n = std::min(n, (size_t)ec.keep * (n / (size_t)ec.total));  // samples per duration frame = len // sum(dur), as Python
+  else if (n > kEndTrim) n -= kEndTrim;
   size_t s0 = trimLead ? SpeechStart(w, n) : 0;
   if (s0 == std::string::npos) s0 = 0;
   std::vector<float> y(w + s0, w + n);
@@ -402,9 +454,9 @@ bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>&
 bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead) {
   FrontInputs f;
   MakeInputs(f, impl_->mem, ids, style, speed, hasMix_, mixAlpha_, mixBeta_, hasNoise_, rng_);
-  const char* fout[3] = {"gx", "har", "ref"};
+  const char* fout[4] = {"gx", "har", "ref", "dur"};
   auto tFront = std::chrono::steady_clock::now();
-  auto fr = impl_->front->Run(Ort::RunOptions{nullptr}, f.names.data(), f.in.data(), f.in.size(), fout, 3);
+  auto fr = impl_->front->Run(ShrinkingRunOptions(), f.names.data(), f.in.data(), f.in.size(), fout, hasDur_ ? 4 : 3);
   lastFrontSec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - tFront).count();
   auto gshape = fr[0].GetTensorTypeAndShapeInfo().GetShape();  // [1, C, F]
   const int64_t C = gshape[1], F = gshape[2];
@@ -413,10 +465,21 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
   const size_t harLen = fr[1].GetTensorTypeAndShapeInfo().GetElementCount();
   std::vector<float> ref(fr[2].GetTensorData<float>(), fr[2].GetTensorData<float>() + fr[2].GetTensorTypeAndShapeInfo().GetElementCount());
   int64_t rshape[2] = {1, (int64_t)ref.size()};
+  // 2026-11-28: end-of-sentence pop (see FindEndCut): emit only the frames before the cut, Fe of F. gx frames per duration
+  // frame = F / sum(dur) (2: 600 samples per duration frame, kHop = 300). Chunks past the cut are not generated; the last
+  // chunk ends at Fe, but its generator window may still read right-context frames past it (as Python's whole decoder does).
+  int64_t Fe = F;
+  bool endCut = false;
+  EndCut ec;
+  if (hasDur_ && FindEndCut(ids, fr[3].GetTensorData<int64_t>(), fr[3].GetTensorTypeAndShapeInfo().GetElementCount(), &ec) &&
+      F / ec.total > 0) {
+    Fe = std::min(F, ec.keep * (F / ec.total));
+    endCut = true;
+  }
 
   // chunk plan: [0, first), then growing chunks; no tiny last chunk
-  std::vector<int64_t> b{0, std::min<int64_t>(trimLead ? kFirstChunkTrim : kFirstChunk, F)};
-  for (int64_t size = kChunk; b.back() < F; size = std::min<int64_t>(size * 2, kMaxChunk)) b.push_back(std::min(b.back() + size, F));
+  std::vector<int64_t> b{0, std::min<int64_t>(trimLead ? kFirstChunkTrim : kFirstChunk, Fe)};
+  for (int64_t size = kChunk; b.back() < Fe; size = std::min<int64_t>(size * 2, kMaxChunk)) b.push_back(std::min(b.back() + size, Fe));
   if (b.size() > 3 && b[b.size() - 1] - b[b.size() - 2] < kChunk / 3) b.erase(b.end() - 2);
 
   const int XF = kCrossfade * kHop;
@@ -426,7 +489,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
   const char* gout = "wav";
   auto window = [&](size_t k, int64_t* a, int64_t* xe, int64_t* z) {
     int64_t s = b[k], e = b[k + 1];
-    *xe = e == F ? e : std::min<int64_t>(F, e + kCrossfade);
+    *xe = e == Fe ? e : std::min<int64_t>(F, e + kCrossfade);
     *a = std::max<int64_t>(0, s - kContext); *z = std::min<int64_t>(F, *xe + kContext);
   };
   double rate = 0;
@@ -447,7 +510,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
   };
   for (size_t k = 0; k + 1 < b.size(); k++) {
     int64_t s = b[k], e = b[k + 1];
-    bool last = e == F;
+    bool last = e == Fe;
     int64_t a, xe, z;
     window(k, &a, &xe, &z);
     const int64_t W = z - a;
@@ -470,7 +533,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
     for (size_t i = 0; i < tail.size() && i < y.size(); i++) y[i] = tail[i] * (1 - fade[i]) + y[i] * fade[i];
     size_t n = last ? y.size() : std::min(y.size(), (size_t)(e - s) * kHop);  // this chunk's final samples
     if (last) {
-      if (y.size() > kEndTrim) y.resize(y.size() - kEndTrim);
+      if (!endCut && y.size() > kEndTrim) y.resize(y.size() - kEndTrim);  // with the end cut: ends exactly at Fe
       n = y.size();
     } else {
       tail.assign(y.begin() + n, y.end());
@@ -508,6 +571,14 @@ bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& s
   }
 }
 
+std::string Engine::EndProfiling() {
+  if (!getenv("ST2_PROFILE") || !impl_) return {};
+  Ort::Session* s = impl_->whole ? impl_->whole.get() : impl_->front.get();
+  if (!s) return {};
+  Ort::AllocatorWithDefaultOptions a;
+  return s->EndProfilingAllocated(a).get();
+}
+
 bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
                         std::vector<float>* pcm, std::string* err, const std::string& voice) {
   pcm->clear();
@@ -515,22 +586,229 @@ bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& s
                     err, voice);
 }
 
+// ---- Model cache (2026-11-28: idle models are unloaded) ----
+// `loaded` holds a strong reference to each cached model, with its last use. `alive` lists every engine that has not
+// finished being destroyed: a line being spoken or a prefetch job holds its own shared_ptr, so an evicted model that is
+// still held is put back rather than loaded a second time, and one whose destructor is still running (its weak_ptr has
+// expired, the entry is still there) is waited for, so two copies of a model are never in memory at once. Each engine's
+// deleter erases its own `alive` entry once it has freed everything, on whichever thread dropped the last reference.
+// Loads run outside the mutex (a ~1.2 s load must not stall Speak calls on models already loaded); `loading` makes a
+// second request for the same path wait for the first load instead of loading it again. MaxModels is a hard cap on
+// cached + loading models: room is made (and the memory released) before a new load starts, and loads past the cap
+// wait. A model evicted while a line still holds it stays in memory until that line ends; eviction prefers models
+// nobody holds, so this only happens when every candidate is in use.
+namespace {
+using Clock = std::chrono::steady_clock;
+struct CacheEntry { std::shared_ptr<Engine> eng; Clock::time_point lastUse; };
+struct AliveEntry { std::weak_ptr<Engine> eng; uint64_t id; };
+struct ModelCache {
+  std::mutex m;
+  std::condition_variable cv;
+  std::map<std::string, CacheEntry> loaded;
+  std::map<std::string, AliveEntry> alive;
+  std::set<std::string> loading;
+  std::vector<std::string> evictions;  // for the log, taken by TakeEvictions
+  uint64_t nextId = 1;
+  int maxLoaded = 0;     // 0 = unlimited
+  double idleSec = 0;    // 0 = never unload for idleness
+};
+// Never destroyed: an engine's deleter uses the cache, and at process exit it would otherwise run after the cache (and
+// after the ONNX Runtime environment) had been torn down. The OS reclaims everything at exit anyway.
+ModelCache& Cache() { static ModelCache* c = new ModelCache; return *c; }
+
+std::string BaseName(const std::string& p) { return p.substr(p.find_last_of("\\/") + 1); }
+double Since(Clock::time_point a, Clock::time_point now) { return std::chrono::duration<double>(now - a).count(); }
+
+// The engine's deleter: frees the model, gives the memory back, then tells waiting loads that this copy is gone. Runs on
+// the thread that dropped the last shared_ptr (never with c.m held: the cache only drops references after unlocking).
+// On Windows the freed pages return to the OS by themselves (measured: 4 models 2934 -> 40 MB working set); glibc keeps
+// freed heap in its arenas (2334 -> 1747 MB), so trim it there.
+void DestroyEngine(const std::string& path, uint64_t id, Engine* p) {
+  delete p;
+#if defined(__GLIBC__)
+  malloc_trim(0);
+#endif
+  ModelCache& c = Cache();
+  std::lock_guard<std::mutex> lk(c.m);
+  auto it = c.alive.find(path);
+  if (it != c.alive.end() && it->second.id == id) c.alive.erase(it);
+  c.cv.notify_all();
+}
+
+// Caller holds c.m. Moves the evicted engine into *drop, to be released after the mutex is unlocked.
+void Evict(ModelCache& c, std::map<std::string, CacheEntry>::iterator it, const char* reason, Clock::time_point now,
+           std::vector<std::shared_ptr<Engine>>* drop) {
+  char b[96]; snprintf(b, sizeof b, " (%s, unused for %.0fs)", reason, Since(it->second.lastUse, now));
+  c.evictions.push_back(BaseName(it->first) + b);
+  drop->push_back(std::move(it->second.eng));
+  c.loaded.erase(it);
+}
+// Only the cache holds it (exact under c.m: other references are only ever copied from `loaded` under c.m), so evicting
+// it really frees its memory.
+bool Unheld(const CacheEntry& e) { return e.eng.use_count() == 1; }
+// Evicts while cached + loading models exceed maxLoaded, never `keep` (the model just requested). The least recently
+// used model nobody else holds goes first; a model in use (its memory stays until its line ends) only when all are.
+void EvictOverCap(ModelCache& c, const std::string& keep, Clock::time_point now, std::vector<std::shared_ptr<Engine>>* drop) {
+  while (c.maxLoaded > 0 && (int)(c.loaded.size() + c.loading.size()) > c.maxLoaded) {
+    auto lru = c.loaded.end(), lruFree = c.loaded.end();
+    for (auto it = c.loaded.begin(); it != c.loaded.end(); ++it) {
+      if (it->first == keep) continue;
+      if (lru == c.loaded.end() || it->second.lastUse < lru->second.lastUse) lru = it;
+      if (Unheld(it->second) && (lruFree == c.loaded.end() || it->second.lastUse < lruFree->second.lastUse)) lruFree = it;
+    }
+    if (lruFree != c.loaded.end()) Evict(c, lruFree, "LRU", now, drop);
+    else if (lru != c.loaded.end()) Evict(c, lru, "LRU, in use: freed when its line ends", now, drop);
+    else break;
+  }
+}
+// An evicted engine whose destructor is still running (its memory is not back yet).
+bool AnyDying(const ModelCache& c) {
+  for (const auto& kv : c.alive) if (kv.second.eng.expired()) return true;
+  return false;
+}
+// Drops the evicted engines' cache references (the caller has unlocked the mutex). The last reference runs
+// DestroyEngine: here, unless a running line still holds one.
+void Release(std::vector<std::shared_ptr<Engine>>* drop) { drop->clear(); }
+}  // namespace
+
 std::shared_ptr<Engine> GetSharedEngine(const std::string& modelPath, int threads, std::string* err, std::string* note,
-                                        bool allowStreaming) {
-  static std::mutex m;
-  // Strong references: a model stays loaded for the life of the process (WoW may create a new SAPI voice object
-  // per line; with weak references the ~1.7 s load would repeat whenever the last one was released).
-  static std::map<std::string, std::shared_ptr<Engine>> cache;
-  std::lock_guard<std::mutex> lk(m);
-  if (auto e = cache[modelPath]) return e;
-  auto e = std::make_shared<Engine>();
-  if (!e->Load(modelPath, threads, err, note, allowStreaming)) return nullptr;
-  std::vector<float> warm, style(kStyleDim, 0.f); std::string werr;
-  auto t0 = std::chrono::steady_clock::now();
-  e->Synthesize("Hi.", style, 1.0f, &warm, &werr);  // first run is ~1 s slower: pay it at load, not on a quest line
-  if (note) { char b[48]; snprintf(b, sizeof b, ", warm-up %.2fs", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); *note += b; }
-  cache[modelPath] = e;
+                                        bool allowStreaming, bool* loaded) {
+  if (loaded) *loaded = false;
+  ModelCache& c = Cache();
+  std::vector<std::shared_ptr<Engine>> drop;  // evicted engines: released after the mutex, below
+  std::shared_ptr<Engine> e;
+  uint64_t id = 0;
+  {
+    std::unique_lock<std::mutex> lk(c.m);
+    for (;;) {
+      Clock::time_point now = Clock::now();
+      auto it = c.loaded.find(modelPath);
+      if (it != c.loaded.end()) { it->second.lastUse = now; return it->second.eng; }
+      auto al = c.alive.find(modelPath);
+      if (al != c.alive.end()) {
+        if ((e = al->second.eng.lock())) {  // evicted but still in use: put the same engine back
+          c.loaded[modelPath] = {e, now};
+          EvictOverCap(c, modelPath, now, &drop);
+          break;
+        }
+        c.cv.wait(lk);  // the old copy is still being destroyed: wait until its memory is back
+        continue;
+      }
+      if (c.loading.count(modelPath) || (c.maxLoaded > 0 && ((int)c.loading.size() >= c.maxLoaded || AnyDying(c)))) {
+        c.cv.wait(lk);  // another thread is loading this model, the cap is taken up by loads, or an unloaded model is
+        continue;       // still being freed (tens of ms): wait for them, so the new load never adds to their memory
+      }
+      c.loading.insert(modelPath);
+      id = c.nextId++;
+      EvictOverCap(c, modelPath, now, &drop);  // make room before loading, so RAM never holds MaxModels+1 models
+      break;
+    }
+  }
+  Release(&drop);  // unloads happen here, outside the mutex (and, for a new load, before it starts)
+  if (!e) {
+    bool ok = false;
+    try {
+      e = std::shared_ptr<Engine>(new Engine, [modelPath, id](Engine* p) { DestroyEngine(modelPath, id, p); });
+      ok = e->Load(modelPath, threads, err, note, allowStreaming);
+      if (ok) {
+        std::vector<float> warm, style(kStyleDim, 0.f); std::string werr;
+        auto t0 = Clock::now();
+        e->Synthesize("Hi.", style, 1.0f, &warm, &werr);  // first run is ~1 s slower: pay it at load, not on a quest line
+        if (note) { char b[48]; snprintf(b, sizeof b, ", warm-up %.2fs", Since(t0, Clock::now())); *note += b; }
+      }
+    } catch (const std::exception& ex) {
+      *err = std::string("model load: ") + ex.what();
+      ok = false;
+    }
+    if (!ok) e.reset();  // a failed load is freed before the lock (its deleter takes c.m)
+    std::lock_guard<std::mutex> lk(c.m);
+    c.loading.erase(modelPath);
+    c.cv.notify_all();
+    if (e) {
+      Clock::time_point now = Clock::now();
+      c.loaded[modelPath] = {e, now};
+      c.alive[modelPath] = {e, id};
+      EvictOverCap(c, modelPath, now, &drop);  // only if a held model was put back while this one loaded
+      if (loaded) *loaded = true;
+    }
+  }
+  Release(&drop);
   return e;
+}
+
+void SetModelCachePolicy(int maxLoaded, double idleSec) {
+  ModelCache& c = Cache();
+  std::lock_guard<std::mutex> lk(c.m);
+  c.maxLoaded = std::max(0, maxLoaded);
+  c.idleSec = std::max(0.0, idleSec);
+  c.cv.notify_all();  // a raised cap can let a waiting load start
+}
+
+void TrimModelCache() {
+  ModelCache& c = Cache();
+  std::vector<std::shared_ptr<Engine>> drop;
+  {
+    std::lock_guard<std::mutex> lk(c.m);
+    Clock::time_point now = Clock::now();
+    if (c.idleSec > 0)
+      for (auto it = c.loaded.begin(); it != c.loaded.end();) {
+        auto next = std::next(it);
+        // A model still held (a prefetch job queued on it) is left for a later pass, when unloading it frees memory.
+        if (Since(it->second.lastUse, now) > c.idleSec && Unheld(it->second)) Evict(c, it, "idle", now, &drop);
+        it = next;
+      }
+    EvictOverCap(c, std::string(), now, &drop);  // a lowered cap
+  }
+  Release(&drop);
+}
+
+std::vector<std::string> TakeEvictions() {
+  ModelCache& c = Cache();
+  std::lock_guard<std::mutex> lk(c.m);
+  std::vector<std::string> r;
+  r.swap(c.evictions);
+  return r;
+}
+
+int LoadedModelCount() {
+  ModelCache& c = Cache();
+  std::lock_guard<std::mutex> lk(c.m);
+  return (int)c.loaded.size();
+}
+
+int AliveModelCount() {
+  ModelCache& c = Cache();
+  std::lock_guard<std::mutex> lk(c.m);
+  return (int)c.alive.size();  // includes one still being destroyed
+}
+
+double ProcessWorkingSetMB() {
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS_EX pmc{}; pmc.cb = sizeof(pmc);
+  return K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)) ? pmc.WorkingSetSize / 1048576.0 : -1;
+#else
+  long size = 0, resident = 0;
+  FILE* f = fopen("/proc/self/statm", "r");
+  if (!f) return -1;
+  int n = fscanf(f, "%ld %ld", &size, &resident);
+  fclose(f);
+  return n == 2 ? resident * (double)sysconf(_SC_PAGESIZE) / 1048576.0 : -1;
+#endif
+}
+
+double ProcessPrivateMB() {
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS_EX pmc{}; pmc.cb = sizeof(pmc);
+  return K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)) ? pmc.PrivateUsage / 1048576.0 : -1;
+#else
+  // Resident anonymous memory (statm resident - shared): the heap and other private pages actually in RAM.
+  long size = 0, resident = 0, shared = 0;
+  FILE* f = fopen("/proc/self/statm", "r");
+  if (!f) return -1;
+  int n = fscanf(f, "%ld %ld %ld", &size, &resident, &shared);
+  fclose(f);
+  return n == 3 ? (resident - shared) * (double)sysconf(_SC_PAGESIZE) / 1048576.0 : -1;
+#endif
 }
 
 }  // namespace st2
