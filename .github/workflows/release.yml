@@ -91,7 +91,9 @@ jobs:
           Copy-Item deps\ort\ThirdPartyNotices.txt "$pkg\licenses\onnxruntime-ThirdPartyNotices.txt"
           Copy-Item LICENSE "$pkg\licenses\espeak-ng-GPL-3.0.txt"
           Set-Content "$pkg\VERSION" "$env:VERSION ($($env:GITHUB_SHA.Substring(0, 7)))"
-          Compress-Archive "$pkg\*" QuestToSpeechEngine.zip
+          # 7-Zip, not Compress-Archive: Windows PowerShell 5.1's writes backslashes as path separators.
+          Push-Location $pkg; 7z a -tzip -mx=9 ..\..\QuestToSpeechEngine.zip * | Out-Null; $code = $LASTEXITCODE; Pop-Location
+          if ($code -ne 0) { throw "7z failed ($code)" }
           Get-Item QuestToSpeechEngine.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
       - name: Publish the test build
