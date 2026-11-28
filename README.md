@@ -44,3 +44,5 @@ Models are made on the training side (`voice-training/styletts2`): fine-tune (`t
 (`export_onnx.py`, 5 diffusion steps in the graph), `dedup_onnx.py`, `make_rt_model.sh` (fused ops),
 `make_styles.py` (style files from the fine-tune's encoders); `make_stream_model.sh` for the streaming pair.
 Benchmark harness: `speed/bench.py`.
+Models exported since 2026-11-28 also output `dur` (per-token durations; the front graph passes it through): the engine then
+cuts the end-of-sentence pop in the final punctuation token, as `render_ckpt.py` does. Older models still load (50-sample trim).

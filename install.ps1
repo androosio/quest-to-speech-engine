@@ -7,11 +7,14 @@ Installs (or removes) the StyleTTS2 SAPI voices for testing. Run from an ADMIN P
   & "C:\Users\you\st2sapi_build\install.ps1" -Remove    # unregister and delete
 
 Copies out\ (engine DLL, onnxruntime, espeak-ng, model.onnx, models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
-registers the COM engine and one SAPI voice per styles\<model> folder: "StyleTTS2 <Model>" (token
+registers the COM engine and one SAPI voice per styles\<model> folder (styles\<model>\model.txt = a shared group model): "StyleTTS2 <Model>" (token
 QuestToSpeech_st2_<model>). The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
 code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
 #>
-param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 50)
+# -MaxModels: models the engine keeps loaded at once in a process (least recently used unloaded first; 0 = unlimited).
+#   Default (-1, not written to the tokens): auto, a tenth of the PC's RAM / ~200 MB per model, at least 2 (16 GB -> 8).
+# -IdleMinutes: unload a model unused for this long (0 = never). Each loaded c5 model is ~195 MB in WoW; a reload ~0.55 s.
+param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15)
 $ErrorActionPreference = 'Stop'
 $Clsid  = '{6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}'
 $App    = 'C:\Program Files\StyleTTS2 Voices'
@@ -112,8 +115,12 @@ foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory) {
     # A voice's own model (models\<model>.onnx, e.g. a fine-tune) wins over the shared model.onnx;
     # styles\<model>\espeak.txt names its espeak accent (en-029 for trolls), default en-us.
     # (models\<model>.front.onnx + .gen.onnx alone = a streaming-only model: the engine looks for them beside ModelPath)
-    $own = Join-Path $App "models\$m.onnx"
-    $ownStream = Join-Path $App "models\$m.front.onnx"
+    # styles\<model>\model.txt (2026-11-28): the name of a shared accent-group model in models\ (e.g. draenei_shared), so
+    # several packs' voices use ONE model file, which the engine loads once (GetSharedEngine keys on the path).
+    $mt = Join-Path $d.FullName 'model.txt'
+    $mname = if (Test-Path $mt) { (Get-Content $mt -First 1).Trim() } else { $m }
+    $own = Join-Path $App "models\$mname.onnx"
+    $ownStream = Join-Path $App "models\$mname.front.onnx"
     Set-ItemProperty $key 'ModelPath' $(if ((Test-Path $own) -or (Test-Path $ownStream)) { $own } else { Join-Path $App 'model.onnx' })
     $esp = Join-Path $d.FullName 'espeak.txt'
     Set-ItemProperty $key 'EspeakVoice' $(if (Test-Path $esp) { (Get-Content $esp -First 1).Trim() } else { 'en-us' })
@@ -121,6 +128,8 @@ foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory) {
     Set-ItemProperty $key 'DataDir' $App
     New-ItemProperty $key 'Threads' -Value $Threads -PropertyType DWord -Force | Out-Null
     New-ItemProperty $key 'ShoutBlend' -Value $ShoutBlend -PropertyType DWord -Force | Out-Null
+    if ($MaxModels -ge 0) { New-ItemProperty $key 'MaxModels' -Value $MaxModels -PropertyType DWord -Force | Out-Null }
+    New-ItemProperty $key 'IdleMinutes' -Value $IdleMinutes -PropertyType DWord -Force | Out-Null
     Set-ItemProperty "$key\Attributes" 'Name' $name
     Set-ItemProperty "$key\Attributes" 'Gender' $gender
     Set-ItemProperty "$key\Attributes" 'Age' 'Adult'
