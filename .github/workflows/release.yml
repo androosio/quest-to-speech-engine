@@ -1,0 +1,120 @@
+# Builds the engine on Windows, signs it with the kept release certificate and publishes it as QuestToSpeechEngine.zip.
+#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with QuestToSpeechEngine.zip
+#   Run workflow (Actions tab)           -> the pre-release "Test build" (tag test-build), replaced on each run
+# Needs the secrets SIGNING_PFX_BASE64 and SIGNING_PFX_PASSWORD (tools/new-signing-cert.sh --set-secrets makes them).
+# The zip holds the engine only (no voices): unzip it, put voice packs in styles\ and models\, run install.ps1 as admin.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: powershell
+
+env:
+  # Pinned downloads (the same files as deps/ on the dev PC).
+  ORT_VERSION: '1.32.0'
+  ORT_SHA256: a9150bc2992cbbb6722070da9910e1ffa989a8bfc67bdd5bb8e745ca755641db
+  ESPEAK_VERSION: '1.52.0'
+  ESPEAK_SHA256: 7f673c709ea5dd579d3b5ebb98688cc575328a6ab7438d2bc405b88cedaeafb9
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME -replace '^v', '' }
+          else { $version = "0.0.0.$env:GITHUB_RUN_NUMBER" }
+          if ($version -notmatch '^\d+(\.\d+){0,3}$') { throw "the tag $env:GITHUB_REF_NAME is not v<major>.<minor>.<patch>" }
+          "VERSION=$version" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Fetch onnxruntime and espeak-ng
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          function Get-Pinned([string]$url, [string]$file, [string]$sha) {
+              Invoke-WebRequest $url -OutFile $file -UseBasicParsing
+              $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+              if ($got -ne $sha) { throw "${file}: SHA-256 $got, expected $sha" }
+          }
+          New-Item deps -ItemType Directory -Force | Out-Null
+          Get-Pinned "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/$env:ORT_VERSION" deps\ort.zip $env:ORT_SHA256
+          Expand-Archive deps\ort.zip deps\ort
+          Get-Pinned "https://github.com/espeak-ng/espeak-ng/releases/download/$env:ESPEAK_VERSION/espeak-ng.msi" deps\espeak-ng.msi $env:ESPEAK_SHA256
+          # An administrative install only unpacks the MSI: nothing is installed on the runner.
+          $msi = (Resolve-Path deps\espeak-ng.msi).Path; $to = Join-Path (Get-Location) 'deps\espeak'
+          $p = Start-Process msiexec.exe -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=`"$to`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec /a failed ($($p.ExitCode))" }
+
+      - name: Build
+        run: |
+          cmd /c build.cmd deps\ort\build\native\include
+          if ($LASTEXITCODE -ne 0) { throw "build.cmd failed ($LASTEXITCODE)" }
+          Copy-Item deps\ort\runtimes\win-x64\native\onnxruntime.dll out\st2_onnxruntime.dll
+          $espeak = Get-ChildItem deps\espeak -Recurse -Filter libespeak-ng.dll | Select-Object -First 1
+          if (-not $espeak) { throw 'no libespeak-ng.dll in the espeak-ng MSI' }
+          Copy-Item $espeak.FullName out\
+          Copy-Item (Join-Path $espeak.DirectoryName 'espeak-ng-data') out\ -Recurse
+          Remove-Item out\* -Include *.obj, *.exp, *.lib
+
+      - name: Smoke test (espeak-ng loads and phonemises)
+        run: |
+          $out = & out\st2say.exe --phonemes out 'Take the road east, friend.'
+          if ($LASTEXITCODE -ne 0 -or -not $out) { throw "st2say --phonemes failed ($LASTEXITCODE)" }
+          $out
+
+      - name: Sign
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          if (-not $env:SIGNING_PFX_BASE64) { throw 'the secret SIGNING_PFX_BASE64 is not set: run tools/new-signing-cert.sh --set-secrets' }
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+          try { & tools\Sign-Release.ps1 -Pfx $pfx -Dir out } finally { Remove-Item $pfx -ErrorAction SilentlyContinue }
+
+      - name: Package
+        run: |
+          $pkg = 'pkg\QuestToSpeechEngine'
+          New-Item "$pkg\licenses" -ItemType Directory -Force | Out-Null
+          Copy-Item out\* $pkg -Recurse
+          Copy-Item install.ps1, README.md, LICENSE, LICENSING.md $pkg
+          Copy-Item deps\ort\LICENSE "$pkg\licenses\onnxruntime-LICENSE.txt"
+          Copy-Item deps\ort\ThirdPartyNotices.txt "$pkg\licenses\onnxruntime-ThirdPartyNotices.txt"
+          Copy-Item LICENSE "$pkg\licenses\espeak-ng-GPL-3.0.txt"
+          Set-Content "$pkg\VERSION" "$env:VERSION ($($env:GITHUB_SHA.Substring(0, 7)))"
+          Compress-Archive "$pkg\*" QuestToSpeechEngine.zip
+          Get-Item QuestToSpeechEngine.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - name: Publish the test build
+        if: github.ref_type != 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub's API fails now and then (HTTP 500): each attempt starts over, up to 4 times.
+          for attempt in 1 2 3 4; do
+            gh release delete test-build --cleanup-tag --yes 2>/dev/null || true
+            if gh release create test-build QuestToSpeechEngine.zip --prerelease \
+                --target "$GITHUB_SHA" --title "Test build (${GITHUB_SHA::7})" \
+                --notes "Built from ${GITHUB_SHA::7} by a manual run of the release workflow. Replaced by the next one; not a release."; then
+              exit 0
+            fi
+            echo "attempt $attempt failed, trying again"; sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: QuestToSpeechEngine.zip
+          generate_release_notes: true

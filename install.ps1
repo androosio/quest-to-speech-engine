@@ -6,7 +6,8 @@ Installs (or removes) the StyleTTS2 SAPI voices for testing. Run from an ADMIN P
   & "C:\Users\you\st2sapi_build\install.ps1" -Test      # time StyleTTS2 voices vs the Spoken Players human female
   & "C:\Users\you\st2sapi_build\install.ps1" -Remove    # unregister and delete
 
-Copies out\ (engine DLL, onnxruntime, espeak-ng, model.onnx, models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
+Copies out\ (or, from a release zip, the folder this script is in: engine DLL, onnxruntime, espeak-ng, model.onnx,
+models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
 registers the COM engine and one SAPI voice per styles\<model> folder (styles\<model>\model.txt = a shared group model): "StyleTTS2 <Model>" (token
 QuestToSpeech_st2_<model>). The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
 code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
@@ -18,7 +19,8 @@ param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$S
 $ErrorActionPreference = 'Stop'
 $Clsid  = '{6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}'
 $App    = 'C:\Program Files\StyleTTS2 Voices'
-$Src    = Join-Path $PSScriptRoot 'out'
+# A dev build is in out\ beside this script; a release zip has the engine beside it.
+$Src    = if (Test-Path (Join-Path $PSScriptRoot 'out\st2sapi.dll')) { Join-Path $PSScriptRoot 'out' } else { $PSScriptRoot }
 $Tokens = 'HKLM:\SOFTWARE\Microsoft\Speech\Voices\Tokens'
 $ClsKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
 
@@ -69,8 +71,19 @@ function Remove-OurCertificates {
         }
     }
 }
+# A release build is signed with the kept release certificate, whose public part ships beside it as engine.cer
+# (tools/Sign-Release.ps1): the install trusts that one instead of making its own.
+function Remove-ReleaseCertificate {
+    $cer = Join-Path $App 'engine.cer'
+    if (-not (Test-Path $cer)) { return }
+    $t = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cer).Thumbprint
+    foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') {
+        if (Test-Path "$store\$t") { Remove-Item "$store\$t" }
+    }
+}
 if ($Remove) {
     Remove-OurCertificates
+    Remove-ReleaseCertificate
     if (Test-Path $App) { Remove-Item $App -Recurse -Force }
     Write-Host 'StyleTTS2 voices removed.'
     return
@@ -78,13 +91,26 @@ if ($Remove) {
 
 if (-not (Test-Path (Join-Path $Src 'st2sapi.dll'))) { throw "no build at $Src" }
 New-Item -ItemType Directory -Force $App | Out-Null
+Remove-ReleaseCertificate  # the previous install's, if any (a dev build replacing a release, or a new certificate)
 Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav'
+$releaseCer = Join-Path $Src 'engine.cer'
+if (-not (Test-Path $releaseCer)) { Remove-Item (Join-Path $App 'engine.cer') -ErrorAction SilentlyContinue }
 
 # WoW only loads signed voice engines (and signed DLLs they load: libespeak-ng.dll; onnxruntime is Microsoft's).
 # As Spoken Players' Sign-Engine.ps1: a fresh self-signed code-signing certificate, trusted on this PC (Trusted Root
 # and Trusted Publishers), signs every DLL here that has no valid signature; then its private key is deleted, so it
 # can sign nothing else, ever. -Remove takes the certificates out again.
 Remove-OurCertificates
+if (Test-Path $releaseCer) {
+    $release = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $releaseCer
+    foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') { Import-Certificate -FilePath $releaseCer -CertStoreLocation $store | Out-Null }
+    Write-Host "trusted the release certificate $($release.Thumbprint) ($($release.Subject))"
+    foreach ($f in Get-ChildItem $App -Filter *.dll) {
+        $sig = Get-AuthenticodeSignature $f.FullName
+        if ($sig.Status -ne 'Valid') { throw "$($f.Name) is not validly signed ($($sig.Status)): a damaged or changed release?" }
+        Write-Host "$($f.Name): signed by $($sig.SignerCertificate.Subject)"
+    }
+} else {
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -CertStoreLocation 'Cert:\CurrentUser\My' `
     -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10)
 $cer = Join-Path $env:TEMP 'st2_engine.cer'
@@ -98,6 +124,7 @@ foreach ($f in Get-ChildItem $App -Filter *.dll) {
 }
 Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
 Remove-Item $cer
+}
 
 $dll = Join-Path $App 'st2sapi.dll'
 New-Item -Path "$ClsKey\InprocServer32" -Force | Out-Null
@@ -105,7 +132,7 @@ Set-ItemProperty $ClsKey '(default)' 'StyleTTS2 SAPI engine'
 Set-ItemProperty "$ClsKey\InprocServer32" '(default)' $dll
 Set-ItemProperty "$ClsKey\InprocServer32" 'ThreadingModel' 'Both'
 
-foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory) {
+foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction SilentlyContinue) {
     $m = $d.Name; $name = "StyleTTS2 $(Pretty $m)"; $key = "$Tokens\QuestToSpeech_st2_$m"
     $gender = if ($m -like '*_female') { 'Female' } else { 'Male' }
     New-Item -Path "$key\Attributes" -Force | Out-Null
@@ -136,5 +163,8 @@ foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory) {
     Set-ItemProperty "$key\Attributes" 'Language' '409'
     Set-ItemProperty "$key\Attributes" 'Vendor' 'StyleTTS2 test'
     Write-Host "registered $name"
+}
+if (-not (Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction SilentlyContinue)) {
+    Write-Warning "no voices in $App\styles: the engine is installed, but there is nothing to speak with yet"
 }
 Write-Host "Installed to $App. Test outside WoW:  & `"$PSCommandPath`" -Test"
