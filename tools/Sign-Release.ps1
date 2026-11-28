@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Signs a release build with the kept release certificate: every .dll and .exe in -Dir without a valid signature
-    (st2sapi.dll, st2say.exe, libespeak-ng.dll; onnxruntime is Microsoft's). WoW only loads signed voice engines,
+    (st2sapi.dll, libespeak-ng.dll; onnxruntime is Microsoft's). WoW only loads signed voice engines,
     and signed DLLs they load.
 
 .DESCRIPTION

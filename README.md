@@ -52,7 +52,7 @@ cuts the end-of-sentence pop in the final punctuation token, as `render_ckpt.py`
 ## Releases
 
 `.github/workflows/release.yml` builds the engine on GitHub's Windows runner (onnxruntime and espeak-ng downloads pinned
-by SHA-256), runs an espeak smoke test, signs the DLLs and `st2say.exe` with the kept release certificate
+by SHA-256), runs an espeak smoke test with `st2say.exe` (not shipped), signs the DLLs with the kept release certificate
 (`tools/Sign-Release.ps1`, timestamped) and publishes `QuestToSpeechEngine.zip` (engine, espeak-ng-data, `engine.cer`,
 `install.ps1`, licences; no voices):
 
