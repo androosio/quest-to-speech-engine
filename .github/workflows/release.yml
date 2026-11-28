@@ -70,6 +70,7 @@ jobs:
           $out = & out\st2say.exe --phonemes out 'Take the road east, friend.'
           if ($LASTEXITCODE -ne 0 -or -not $out) { throw "st2say --phonemes failed ($LASTEXITCODE)" }
           $out
+          Remove-Item out\st2say.exe  # the test CLI: not shipped (nor signed)
 
       - name: Sign
         env:
