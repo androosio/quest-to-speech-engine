@@ -37,4 +37,5 @@ say so publicly:
 2. `licenses/`: espeak-ng GPL-3.0, onnxruntime MIT + ThirdPartyNotices, StyleTTS2 MIT, LICENSE-BREEZE, NOTICE.
 3. The synthetic-voice notice in the installer, the addon description and the model card.
 4. Code signing: WoW only loads signed voice engines. `install.ps1` uses a throwaway self-signed certificate per
-   install (test only); a release signs once with a kept certificate, as the Spoken Players release workflow does.
+   install (dev builds); a release is signed with the kept certificate by the release workflow (README, Releases), and
+   install.ps1 trusts its `engine.cer`.

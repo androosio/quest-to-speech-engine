@@ -9,7 +9,9 @@ speaker picked by a `{sp:N}` code at the start of the text.
 - `src/st2ops.cpp`: fused activation custom ops (Snake, AdaIN+Snake): exact, 25-35% faster than the plain graph.
 - `src/st2sapi.cpp`: the COM/SAPI engine (`ISpTTSEngine`), prefetch cache, timing log.
 - `src/st2say.cpp`: test CLI (no SAPI).
-- `install.ps1`: test installer: copies the build, signs the DLLs (WoW only loads signed engines), registers the voices.
+- `install.ps1`: installer: copies the build, signs the DLLs (WoW only loads signed engines) or, for a release, trusts
+  its certificate (`engine.cer`), and registers the voices.
+- `build.cmd`: the MSVC build (`build.sh` runs it from WSL); `tools/`: release signing.
 - `LICENSING.md`: licences and what a release must include (the engine is GPL-3.0 because of espeak-ng).
 
 ## How WoW plays it
@@ -46,3 +48,18 @@ Models are made on the training side (`voice-training/styletts2`): fine-tune (`t
 Benchmark harness: `speed/bench.py`.
 Models exported since 2026-11-28 also output `dur` (per-token durations; the front graph passes it through): the engine then
 cuts the end-of-sentence pop in the final punctuation token, as `render_ckpt.py` does. Older models still load (50-sample trim).
+
+## Releases
+
+`.github/workflows/release.yml` builds the engine on GitHub's Windows runner (onnxruntime and espeak-ng downloads pinned
+by SHA-256), runs an espeak smoke test, signs the DLLs and `st2say.exe` with the kept release certificate
+(`tools/Sign-Release.ps1`, timestamped) and publishes `QuestToSpeechEngine.zip` (engine, espeak-ng-data, `engine.cer`,
+`install.ps1`, licences; no voices):
+
+- push a tag `v<major>.<minor>.<patch>`: a GitHub release;
+- Actions tab, Run workflow: the pre-release "Test build" (tag `test-build`), replaced on each run.
+
+It needs the repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD`: `tools/new-signing-cert.sh --set-secrets`
+makes the certificate once (kept in `~/.local/share/quest-to-speech-engine-signing`, outside the repository: back it up)
+and stores them. To install a release: unzip, add the voice packs (`styles\<model>\`, `models\`), then run
+`install.ps1` from an admin PowerShell.

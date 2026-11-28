@@ -7,3 +7,5 @@ build-linux/
 *.lib
 *.wav
 stage_troll.sh
+out/
+pkg/
