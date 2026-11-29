@@ -5,7 +5,9 @@
 // Voice token values (HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\<token>), written by install.ps1:
 //   CLSID      this engine's CLSID
 //   ModelPath  full path of the .onnx model
-//   StyleDir   folder with <speaker>_calm.bin (and optional <speaker>_shout.bin), float32[256] each
+//   StyleDir   folder with <speaker>_calm.bin (and optional <speaker>_shout.bin), float32[256] each, and optional
+//              gains.txt: "<speaker> <dB>" per line, each speaker's gain to a common loudness (measured offline; a
+//              speaker not listed gets 0 dB). Output goes through a soft limiter, so a gain never clips.
 //   DataDir    folder holding libespeak-ng.dll and espeak-ng-data\ (the engine DLL's folder by default)
 //   Threads    onnxruntime threads (DWORD; 0 or absent = physical cores - 2, clamped to 2..8: leaves cores for WoW)
 //   EspeakVoice espeak-ng voice for the phonemes (default en-us; en-029 for trolls, as the model was trained)
@@ -145,6 +147,15 @@ static DWORD TokenDword(ISpObjectToken* tok, const wchar_t* name, DWORD def) {
 }
 
 // One unit of output, in order: a sentence to synthesise, or silence.
+// Up to about -1.4 dBFS a sample passes unchanged; above, it bends smoothly towards full scale instead of clipping, so a
+// speaker's loudness gain can lift the rare loud peak without the crackle of a hard clip.
+static inline float SoftLimit(float x) {
+  const float t = 0.85f, a = std::fabs(x);
+  if (a <= t) return x;
+  const float y = t + (1.f - t) * std::tanh((a - t) / (1.f - t));
+  return x < 0 ? -y : y;
+}
+
 struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volume = 1.f; int silenceMs = 0; };
 
 // Synthesise-ahead: a detached worker renders pieces in order while Speak writes the finished ones, so a PC only
@@ -221,6 +232,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::string data = TokenString(tok, L"DataDir", dir), model = TokenString(tok, L"ModelPath", dir + "\\model.onnx");
     styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
     voice_ = TokenString(tok, L"EspeakVoice", "en-us");
+    LoadGains();
     streaming_ = TokenDword(tok, L"Streaming", 0) != 0;
     shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
     threads_ = (int)TokenDword(tok, L"Threads", 0);
@@ -299,6 +311,9 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     for (auto& p : pieces) p.speaker = speaker;
     std::vector<float> calm, shout; std::string err;
     if (!LoadSpeakerStyles(speaker, &calm, &shout, &err)) { Log("Speak: " + err); return E_FAIL; }
+    // The speaker's loudness gain (gains.txt) rides on each piece's volume: cached audio is stored without it.
+    const float gain = GainFor(speaker);
+    for (auto& p : pieces) p.volume *= gain;
 
     auto styleFor = [&](const Piece& p) {
       std::vector<float> st = calm;
@@ -400,7 +415,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       if (firstAudio < 0 && std::any_of(pcm.begin(), pcm.end(), [](float x) { return x != 0.f; })) firstAudio = Secs(tStart);
       samples += pcm.size();
       buf.resize(pcm.size());
-      for (size_t i = 0; i < pcm.size(); i++) buf[i] = (int16_t)(std::max(-1.f, std::min(1.f, pcm[i])) * 32767.f);
+      for (size_t i = 0; i < pcm.size(); i++) buf[i] = (int16_t)(SoftLimit(pcm[i]) * 32767.f);
       // Write in ~100 ms chunks so an abort is noticed quickly.
       for (size_t off = 0; off < buf.size(); off += st2::kSampleRate / 10) {
         if (site->GetActions() & SPVES_ABORT) { pl->abort = true; aborted = true; logLine(); return S_OK; }
@@ -429,6 +444,21 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     }
     return e;
   }
+  // gains.txt in the style folder: "<speaker> <dB>" per line ('#' starts a comment), clamped to -12..+18 dB.
+  void LoadGains() {
+    gains_.clear();
+    FILE* f = nullptr;
+    if (fopen_s(&f, (styleDir_ + "\\gains.txt").c_str(), "r") != 0 || !f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      int sp; float db;
+      if (line[0] != '#' && sscanf_s(line, "%d %f", &sp, &db) == 2 && sp >= 0)
+        gains_[sp] = std::pow(10.f, std::max(-12.f, std::min(18.f, db)) / 20.f);
+    }
+    fclose(f);
+    Log(Fmt("gains: %zu speakers in %s\\gains.txt", gains_.size(), styleDir_.c_str()));
+  }
+  float GainFor(int speaker) const { auto it = gains_.find(speaker); return it == gains_.end() ? 1.f : it->second; }
   bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::string* err) {
     std::string base = styleDir_ + "\\" + std::to_string(speaker);
     if (!st2::LoadStyle(base + "_calm.bin", calm, err)) {
@@ -442,6 +472,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   std::atomic<ULONG> refs_{1};
   ISpObjectToken* token_ = nullptr;
   std::string modelPath_, styleDir_, voice_ = "en-us", model_, loadNote_;
+  std::map<int, float> gains_;  // speaker -> linear gain (gains.txt)
   int threads_ = 0;
   bool streaming_ = false;
   float shoutBlend_ = 0.f;
