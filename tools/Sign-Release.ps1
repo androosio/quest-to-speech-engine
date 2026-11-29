@@ -11,20 +11,25 @@
     goes beside the files as engine.cer: install.ps1 has the PC trust it (Trusted Root and Trusted Publishers)
     instead of making a throwaway certificate of its own. Nothing is trusted or changed on this PC.
 
+    -Setup: -Dir holds the voices' setup (tools/Build-Installer.ps1), not the engine: its .exe is signed, no engine.cer.
+
 .EXAMPLE
     $env:SIGNING_PFX_PASSWORD = '...'; .\tools\Sign-Release.ps1 -Pfx C:\path\to\signing.pfx -Dir out
 #>
-param([Parameter(Mandatory)][string]$Pfx, [Parameter(Mandatory)][string]$Dir)
+param([Parameter(Mandatory)][string]$Pfx, [Parameter(Mandatory)][string]$Dir, [switch]$Setup)
 
 $ErrorActionPreference = 'Stop'
 $flags = [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet
 $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 ((Resolve-Path $Pfx).Path, $env:SIGNING_PFX_PASSWORD, $flags)
 if (-not $cert.HasPrivateKey) { throw "$Pfx has no private key" }
 Write-Host "certificate $($cert.Thumbprint) ($($cert.Subject)), valid until $($cert.NotAfter.ToString('yyyy-MM-dd'))"
-[IO.File]::WriteAllBytes((Join-Path $Dir 'engine.cer'), $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+if (-not $Setup) {
+    [IO.File]::WriteAllBytes((Join-Path $Dir 'engine.cer'), $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+}
 
 $files = @(Get-ChildItem $Dir -File | Where-Object { $_.Extension -in '.dll', '.exe' })
-if (-not ($files | Where-Object Name -eq 'st2sapi.dll')) { throw "no st2sapi.dll in $Dir" }
+if ($Setup) { if (-not $files) { throw "nothing to sign in $Dir" } }
+elseif (-not ($files | Where-Object Name -eq 'st2sapi.dll')) { throw "no st2sapi.dll in $Dir" }
 foreach ($f in $files) {
     $before = Get-AuthenticodeSignature $f.FullName
     if ($before.Status -eq 'Valid') { Write-Host "$($f.Name): already signed by $($before.SignerCertificate.Subject)"; continue }
