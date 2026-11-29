@@ -21,7 +21,9 @@ bool InitRuntime(const std::string& dir, std::string* err);
 
 // Text front end (espeak-ng is process-global and not thread-safe; calls are serialised internally).
 bool InitEspeak(const std::string& dataDir, std::string* err);
-std::string Phonemize(const std::string& utf8Text, const std::string& voice = "en-us");  // phonemizer-equivalent, tokenized
+// phonemizer-equivalent, tokenized. interj (2026-11-29): interjections espeak spells out (Hm, Mm, Hmph, Grr, Shh, Pfft...)
+// get fixed IPA, as styletts2/interj.py; only for models trained with that table (short-line top-up, <model>.interj).
+std::string Phonemize(const std::string& utf8Text, const std::string& voice = "en-us", bool interj = false);
 std::vector<int64_t> Tokenize(const std::string& phonemes);       // TextCleaner ids with leading 0
 std::vector<std::string> SplitSentences(const std::string& text);  // streaming units (long ones split at commas)
 
@@ -50,6 +52,9 @@ class Engine {
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
                   std::vector<float>* pcm, std::string* err, const std::string& voice = "en-us");
   bool Streaming() const { return streaming_; }
+  // 2026-11-29: the model was trained on short lines with the interjection table (<model>.interj beside <model>.onnx, or env
+  // ST2_INTERJ=1): its phonemes use the table and a lone short sentence is synthesised as is (no SynthesizeShort stopgap).
+  bool Interj() const { return interj_; }
   // Diagnostics (2026-11-28): with env ST2_PROFILE=<file prefix> set before Load, onnxruntime profiles every node; this
   // writes the profile JSON and returns its path (empty when not profiling).
   std::string EndProfiling();
@@ -65,11 +70,14 @@ class Engine {
   static constexpr int kFirstChunk = 16, kChunk = 48, kMaxChunk = 192, kContext = 32, kCrossfade = 4, kHop = 300;
 
  private:
+  bool SynthesizeShort(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
+                       std::string* err, const std::string& voice);
   bool RunWhole(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead);
   bool RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   bool hasNoise_ = false, hasMix_ = false, streaming_ = false;
+  bool interj_ = false;
   bool hasDur_ = false;  // 2026-11-28: the graph also outputs per-token durations "dur" (models exported since then)
   double lastFrontSec_ = 0;
   float mixAlpha_ = 0.3f, mixBeta_ = 0.7f;

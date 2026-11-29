@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <condition_variable>
+#include <regex>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -140,7 +141,24 @@ static std::string PhonemizeChunk(const std::string& text) {
   return out;
 }
 
-std::string Phonemize(const std::string& utf8Text, const std::string& voice) {
+// Interjections espeak spells out as letter names ("Hm" -> "aitch-em"): fixed IPA instead, matched on whole words,
+// case-insensitive, first pattern wins. MUST equal styletts2/interj.py TABLE (parity: styletts2/interj_parity.py).
+static const char* InterjIpa(const std::string& w) {
+  static const std::vector<std::pair<std::regex, const char*>> table = [] {
+    const auto f = std::regex::icase | std::regex::ECMAScript;
+    return std::vector<std::pair<std::regex, const char*>>{
+      {std::regex("hmph", f), u8"h\u02c8m\u0329\u02d0f"}, {std::regex("hr+m+", f), u8"h\u02c8\u0279\u0329m"},
+      {std::regex("m+h+m+", f), u8"m\u0329h\u02c8m\u0329\u02d0"}, {std::regex("h+m+", f), u8"h\u02c8m\u0329\u02d0"},
+      {std::regex("mm+", f), u8"\u02c8m\u0329\u02d0"}, {std::regex("grr+", f), u8"\u0261\u02c8\u0279\u0329\u02d0"},
+      {std::regex("shh+", f), u8"\u02c8\u0283\u02d0"}, {std::regex("pff+t*", f), u8"p\u02c8f\u02d0t"}};
+  }();
+  if (w.size() > 16) return nullptr;
+  for (const auto& e : table) if (std::regex_match(w, e.first)) return e.second;
+  return nullptr;
+}
+static bool IsWordChar(char32_t c) { return c >= 0x80 || c == U'_' || (c < 0x80 && std::isalnum((int)c)); }  // Python \w
+
+std::string Phonemize(const std::string& utf8Text, const std::string& voice, bool interj) {
   std::lock_guard<std::mutex> lk(g_espeakMutex);
   if (!g_t2p) return {};
   if (voice != g_voice) { if (g_setv(voice.c_str()) != 0) g_setv("en-us"); g_voice = voice; }  // per-voice accent (en-029, en-gb-scotland...)
@@ -158,12 +176,27 @@ std::string Phonemize(const std::string& utf8Text, const std::string& voice) {
     if (t.find_first_not_of(' ') == std::string::npos) return;
     for (char32_t c : Decode(PhonemizeChunk(t))) res.push_back(c);
   };
-  for (char32_t c : in) {
+  for (size_t i = 0; i < in.size(); i++) {
+    char32_t c = in[i];
+    if (interj && IsWordChar(c) && (i == 0 || !IsWordChar(in[i - 1]))) {  // start of a word: an interjection?
+      size_t j = i; while (j < in.size() && IsWordChar(in[j])) j++;
+      std::string w = Encode(std::vector<char32_t>(in.begin() + i, in.begin() + j));
+      if (const char* ipa = InterjIpa(w)) {
+        flush();
+        res.push_back(U' '); for (char32_t x : Decode(ipa)) res.push_back(x); res.push_back(U' ');
+        i = j - 1; continue;
+      }
+    }
     if (kPunct.find(c) != std::u32string::npos) {
       flush();
       while (!res.empty() && res.back() == U' ') res.pop_back();
+      // 2026-11-29: as nltk's word_tokenize in training: a run of 2+ dots ("...") is ONE token (was ". . ."), and "…" stays
+      // attached to the word before it ("ˈoʊ…"). Every ellipsis reached the models as tokens they never saw in training.
+      if (c == U'…') { res.push_back(c); res.push_back(U' '); continue; }
       if (!res.empty()) res.push_back(U' ');
-      res.push_back(c); res.push_back(U' ');
+      res.push_back(c);
+      if (c == U'.') while (i + 1 < in.size() && in[i + 1] == U'.') { res.push_back(U'.'); i++; }
+      res.push_back(U' ');
     } else chunk.push_back(c);
   }
   flush();
@@ -201,6 +234,8 @@ std::vector<int64_t> Tokenize(const std::string& phonemes) {
   return ids;
 }
 
+static const int kMinSentenceLetters = 8;  // ASCII letters and digits
+
 std::vector<std::string> SplitSentences(const std::string& text) {
   std::vector<char32_t> t = Decode(text), cur;
   std::vector<std::string> out;
@@ -217,7 +252,18 @@ std::vector<std::string> SplitSentences(const std::string& text) {
     else if (cur.size() > 300 && (t[i] == U',' || t[i] == U';')) push();  // very long sentence: split at a comma
   }
   push();
-  return out;
+  // A sentence of fewer than kMinSentenceLetters letters is never synthesised alone: the model garbles a lone
+  // "Eh?" or "Huh?" into seconds of noise. It joins the sentence after it (the last one joins the one before).
+  // The addon cuts its pieces by this same rule (Text.Sentences), so each piece is one cache key.
+  auto letters = [](const std::string& s) { int n = 0; for (unsigned char c : s) n += std::isalnum(c) ? 1 : 0; return n; };
+  std::vector<std::string> merged;
+  std::string acc;
+  for (auto& s : out) {
+    acc = acc.empty() ? s : acc + " " + s;
+    if (letters(acc) >= kMinSentenceLetters) { merged.push_back(acc); acc.clear(); }
+  }
+  if (!acc.empty()) { if (merged.empty()) merged.push_back(acc); else merged.back() += " " + acc; }
+  return merged;
 }
 
 
@@ -327,6 +373,7 @@ static Ort::Env& GlobalEnv(int threads) {
 }
 
 bool Engine::Load(const std::string& modelPath, int threads, std::string* err, std::string* note, bool allowStreaming) {
+  interj_ = getenv("ST2_INTERJ") != nullptr || std::ifstream(WithSuffix(modelPath, ".interj")).good();
   try {
     impl_ = std::make_unique<Impl>();
     Ort::Env& env = GlobalEnv(threads);
@@ -553,13 +600,79 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
   return true;
 }
 
+// A sentence of under kMinSentenceLetters letters that SplitSentences could not join to another (a whole line of "Eh?"
+// or "Huh?"). The models were trained on almost no one-word clips and none of a bare sound, and on such a short input
+// they often run off into seconds of noise; the output is also random from run to run. So: a pause ("... ") goes in
+// front, which steadies the model (garbles 10/48 -> 2/192 in tests) and is trimmed off again; a result that sounds
+// longer than kShortOkSec is made again, up to kShortTries times, the shortest kept; and what is still too long is cut
+// at kShortCapSec with a short fade, so a garble can never run on for seconds.
+static constexpr double kShortOkSec = 1.0, kShortCapSec = 1.1;
+static constexpr int kShortTries = 4;
+static double SoundingSeconds(const std::vector<float>& w, size_t* first = nullptr) {
+  size_t a = 0, b = w.size();
+  while (a < b && std::fabs(w[a]) < 0.02f) a++;
+  while (b > a && std::fabs(w[b - 1]) < 0.02f) b--;
+  if (first) *first = a;
+  return (b - a) / (double)kSampleRate;
+}
+
+// 2026-11-29: a sentence made only of bare interjections ("Hmm?", "Eh?", "Hmph!", "Uh..."): no model says these well yet
+// (short-line top-up pilot: still nonsense on lone words, PLAN.md 2026-11-29), so a line that is only that is not spoken.
+// Inside a longer sentence (SplitSentences joins them) they are spoken as usual. Real one-word replies (Yes. Aye! Indeed.) are.
+static bool BareInterjectionsOnly(const std::string& s) {
+  static const std::regex word("h+m+|m+h*m+|hmph|hr+m+|gr+|sh+|pf+t*|eh+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|ahem|phew|psst|meh",
+                               std::regex::icase | std::regex::ECMAScript);
+  int words = 0; std::string w;
+  auto done = [&]() { if (w.empty()) return true; words++; bool ok = std::regex_match(w, word); w.clear(); return ok; };
+  for (unsigned char ch : s) {
+    if (std::isalpha(ch)) w += (char)ch;
+    else if (std::isdigit(ch) || ch >= 0x80) return false;
+    else if (!done()) return false;
+  }
+  return done() && words > 0;
+}
+
+bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
+                             std::string* err, const std::string& voice) {
+  std::vector<int64_t> ids = Tokenize(Phonemize("... " + sentence, voice));
+  if (ids.size() < 2) return true;
+  std::vector<float> best;
+  double bestLen = 1e9;
+  std::lock_guard<std::mutex> lk(runMutex_);
+  try {
+    for (int attempt = 0; attempt < kShortTries; attempt++) {
+      std::vector<float> pcm;
+      if (!RunWhole(ids, style, speed, [&pcm](const float* p, size_t n, double) { pcm.insert(pcm.end(), p, p + n); return true; }, true))
+        return false;
+      double len = SoundingSeconds(pcm);
+      if (len < bestLen) { bestLen = len; best.swap(pcm); }
+      if (bestLen <= kShortOkSec) break;
+    }
+  } catch (const std::exception& e) {
+    *err = std::string("onnxruntime: ") + e.what();
+    return false;
+  }
+  size_t first = 0;
+  if (SoundingSeconds(best, &first) > kShortCapSec) {
+    size_t end = std::min(best.size(), first + (size_t)(kShortCapSec * kSampleRate)), fade = kSampleRate * 8 / 100;
+    best.resize(end);
+    for (size_t i = 0; i < fade && i < end; i++) best[end - 1 - i] *= (float)i / fade;
+  }
+  return best.empty() || onChunk(best.data(), best.size(), 0);
+}
+
 bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
                         std::string* err, const std::string& voice, bool trimLead) {
   // Nothing speakable (e.g. the addon's "." preload ping that makes SAPI load a voice's model early): no audio at all,
   // so the ping doesn't hold up WoW's speech queue (it used to render ~0.9 s of near-silence).
   if (std::none_of(sentence.begin(), sentence.end(), [](char ch) { return std::isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80; }))
     return true;
-  std::vector<int64_t> ids = Tokenize(Phonemize(sentence, voice));
+  int letters = 0;
+  for (unsigned char c : sentence) letters += std::isalnum(c) ? 1 : 0;
+  if (letters < kMinSentenceLetters && BareInterjectionsOnly(sentence)) return true;  // not spoken (see BareInterjectionsOnly)
+  if (letters < kMinSentenceLetters && !interj_) return SynthesizeShort(sentence, style, speed, onChunk, err, voice);
+  std::vector<int64_t> ids = Tokenize(Phonemize(sentence, voice, interj_));
+  if (getenv("ST2_DEBUG_PHON")) fprintf(stderr, "phon[%s]: %s\n", interj_ ? "interj" : "espeak", Phonemize(sentence, voice, interj_).c_str());
   if (ids.size() < 2) return true;
   if (ids.size() > 510) ids.resize(510);  // PL-BERT position limit
   std::lock_guard<std::mutex> lk(runMutex_);

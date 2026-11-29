@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
   if (argc >= 4 && !strcmp(argv[1], "--phonemes")) {
     if (!st2::InitEspeak(argv[2], &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     for (const auto& s : st2::SplitSentences(argv[3])) {
-      std::string p = st2::Phonemize(s);
+      std::string p = st2::Phonemize(s, getenv("ST2_VOICE") ? getenv("ST2_VOICE") : "en-us", getenv("ST2_INTERJ") != nullptr);
       printf("%s\n", p.c_str());
       for (auto id : st2::Tokenize(p)) printf("%lld ", (long long)id);
       printf("\n");
@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
     auto a = std::chrono::steady_clock::now();
     double firstChunk = -1; pcm.clear();
     double hold = 0;
-    bool ok = eng->Synthesize(s, style, 1.0f, [&](const float* x, size_t n, double h) {
+    bool ok = eng->Synthesize(s, style, getenv("ST2_SPEED") ? (float)atof(getenv("ST2_SPEED")) : 1.0f, [&](const float* x, size_t n, double h) {
       if (firstChunk < 0) { firstChunk = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); hold = h; }
       pcm.insert(pcm.end(), x, x + n); return true; }, &err, argc > 7 ? argv[7] : "en-us", getenv("ST2_TRIM") != nullptr && first < 0);
     if (!ok) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
