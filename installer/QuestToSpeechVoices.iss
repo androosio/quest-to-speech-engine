@@ -39,7 +39,8 @@ CloseApplications=no
 OutputBaseFilename={#SetupName}
 SetupIconFile=art\icon.ico
 WizardStyle=modern dark includetitlebar
-WizardImageFile=art\wizard.png
+; One per display scale (100-250 %): Setup picks the nearest, so the name is never shrunk (art\make_art.py).
+WizardImageFile=art\wizard.png,art\wizard-205.png,art\wizard-246.png,art\wizard-328.png,art\wizard-410.png
 WizardSmallImageFile=art\wizard-small.png
 Compression=lzma2/ultra64
 SolidCompression=yes
