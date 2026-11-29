@@ -94,6 +94,7 @@ jobs:
           Copy-Item deps\ort\LICENSE "$pkg\licenses\onnxruntime-LICENSE.txt"
           Copy-Item deps\ort\ThirdPartyNotices.txt "$pkg\licenses\onnxruntime-ThirdPartyNotices.txt"
           Copy-Item LICENSE "$pkg\licenses\espeak-ng-GPL-3.0.txt"
+          Copy-Item licenses\* "$pkg\licenses"   # the voices' terms: LICENSE-BREEZE, NOTICE, StyleTTS2 MIT (LICENSING.md)
           Set-Content "$pkg\VERSION" "$env:VERSION ($($env:GITHUB_SHA.Substring(0, 7)))"
           # 7-Zip, not Compress-Archive: Windows PowerShell 5.1's writes backslashes as path separators.
           Push-Location $pkg; 7z a -tzip -mx=9 ..\..\QuestToSpeechEngine.zip * | Out-Null; $code = $LASTEXITCODE; Pop-Location
