@@ -10,8 +10,10 @@ speaker picked by a `{sp:N}` code at the start of the text.
 - `src/st2sapi.cpp`: the COM/SAPI engine (`ISpTTSEngine`), prefetch cache, timing log.
 - `src/st2say.cpp`: test CLI (no SAPI).
 - `install.ps1`: installer: copies the build, signs the DLLs (WoW only loads signed engines) or, for a release, trusts
-  its certificate (`engine.cer`), and registers the voices.
-- `build.cmd`: the MSVC build (`build.sh` runs it from WSL); `tools/`: release signing.
+  its certificate (`engine.cer`), and registers the voices. `-Register` / `-Unregister`: the same without copying,
+  for the setup.
+- `installer/`: the Inno Setup setup (`QuestToSpeechVoices-Setup.exe`): engine + voices, models from Hugging Face.
+- `build.cmd`: the MSVC build (`build.sh` runs it from WSL); `tools/`: release signing, setup build, `voices-info.py`.
 - `LICENSING.md`: licences and what a release must include (the engine is GPL-3.0 because of espeak-ng).
 
 ## How WoW plays it
@@ -61,5 +63,42 @@ by SHA-256), runs an espeak smoke test with `st2say.exe` (not shipped), signs th
 
 It needs the repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD`: `tools/new-signing-cert.sh --set-secrets`
 makes the certificate once (kept in `~/.local/share/quest-to-speech-engine-signing`, outside the repository: back it up)
-and stores them. To install a release: unzip, add the voice packs (`styles\<model>\`, `models\`), then run
-`install.ps1` from an admin PowerShell.
+and stores them. The workflow then builds and signs the setup from the packaged engine (next section) and publishes it
+beside the zip.
+
+To install a release by hand: unzip, add the voice packs (`styles\<model>\`, `models\`), then run `install.ps1` from
+an admin PowerShell. Or run the setup.
+
+## The setup
+
+`QuestToSpeechVoices-Setup.exe` installs to `C:\Program Files\StyleTTS2 Voices` (install.ps1's folder): the release
+package, each voice's small files (style `.bin` files, `model.txt`, `espeak.txt`), and the accent-group models, which it
+downloads from Hugging Face (each checked by SHA-256, from the commit the setup was built at; every URL is listed on the
+Ready page) or takes from a `voices\` folder beside it. Then it runs `install.ps1 -Register` (trust `engine.cer`, register
+the engine and one voice per `styles\<voice>`; command line `/MAXMODELS=n /IDLEMINUTES=n`, default auto and 15).
+
+Voices installed already (by a setup or install.ps1): it lists each group as new, changed or unchanged and offers
+**Update** (download only the models that differ; optionally remove installed voices it does not have) or **Full
+reinstall**. `voices-installed.txt` (SHA-256 and size of each installed file, written as it installs) makes that check
+instant; without it the models are hashed once. Models are downloaded into `downloads\` first, so a cancelled setup
+changes nothing and the next run reuses them. Silent: `/SILENT /MODE=update|full /KEEPOLD=1`.
+
+**Voices list.** `installer/voices-info.txt` (committed) lists every voice file as `<sha256> <size> <path>`, path in the
+Hugging Face repository: `<group>/<model>.onnx` and `<group>/styles/<voice>/<file>`. Write it with
+`tools/voices-info.py local <folder>` (install.ps1's `models\` + `styles\` layout, e.g. `st2sapi_build\out`, or the
+Hugging Face one; `--stage DIR` also writes the upload folder, adding missing `model.txt`/`espeak.txt`) or
+`tools/voices-info.py hf` (from the published repository).
+
+**Hugging Face source: a placeholder for now.** `installer/voices-source.json` names the repository (`repo`, optional
+pinned `revision`). It is `sahnetee/spoken-players` (the old Piper voices, none of these files) with `"placeholder":
+true`, so the build only warns. When the StyleTTS2 models are published: upload the `--stage` folder, set `repo`, set
+`placeholder` to `false`, run `tools/voices-info.py hf`, commit both files.
+
+**Build** (Windows, Inno Setup 6: `winget install JRSoftware.InnoSetup`):
+
+    .\tools\Build-Installer.ps1 -Engine <unzipped QuestToSpeechEngine>                  # out-setup\
+    .\tools\Build-Installer.ps1 -Engine <...> -Local C:\Users\<you>\st2sapi_build\out   # out-setup\local\ + voices\
+
+`-Local` takes the small files from that folder and copies the models Hugging Face lacks into `voices\` beside the
+setup (with the placeholder: all of them; keep the folder with the setup). `-Unsigned` builds from a dev engine to test
+the build only (install.ps1 refuses to register it); `-NoCompile` stops before ISCC.
