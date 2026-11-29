@@ -1,0 +1,8 @@
+Breeze TTS 2 is licensed under the BreezeBlue Research and Non-Commercial License Agreement. Copyright (c) 2026 RESONIA, INC. All Rights Reserved.
+
+The StyleTTS2 voice models installed with this engine are derived from Breeze TTS 2 by BreezeBlue and licensed for
+research and non-commercial use only (LICENSE-BREEZE.txt). What was done: every voice was designed from a text
+description and rendered with Breeze TTS 2; those renders were used to fine-tune StyleTTS2 models (LibriTTS base).
+No voice imitates a real person.
+
+All voices are synthesised by AI (StyleTTS2, Breeze TTS).

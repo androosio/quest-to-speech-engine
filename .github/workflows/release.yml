@@ -1,8 +1,11 @@
-# Builds the engine on Windows, signs it with the kept release certificate and publishes it as QuestToSpeechEngine.zip.
-#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with QuestToSpeechEngine.zip
+# Builds the engine on Windows, signs it with the kept release certificate and publishes it as QuestToSpeechEngine.zip,
+# and the voices' setup (QuestToSpeechVoices-Setup.exe: that engine + the voices, models downloaded from Hugging Face).
+#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with both
 #   Run workflow (Actions tab)           -> the pre-release "Test build" (tag test-build), replaced on each run
 # Needs the secrets SIGNING_PFX_BASE64 and SIGNING_PFX_PASSWORD (tools/new-signing-cert.sh --set-secrets makes them).
 # The zip holds the engine only (no voices): unzip it, put voice packs in styles\ and models\, run install.ps1 as admin.
+# The setup's voices: installer/voices-info.txt and installer/voices-source.json (while that is a placeholder, the
+# setup has no voices: tools/Build-Installer.ps1 only warns).
 name: Release
 
 on:
@@ -91,11 +94,27 @@ jobs:
           Copy-Item deps\ort\LICENSE "$pkg\licenses\onnxruntime-LICENSE.txt"
           Copy-Item deps\ort\ThirdPartyNotices.txt "$pkg\licenses\onnxruntime-ThirdPartyNotices.txt"
           Copy-Item LICENSE "$pkg\licenses\espeak-ng-GPL-3.0.txt"
+          Copy-Item licenses\* "$pkg\licenses"   # the voices' terms: LICENSE-BREEZE, NOTICE, StyleTTS2 MIT (LICENSING.md)
           Set-Content "$pkg\VERSION" "$env:VERSION ($($env:GITHUB_SHA.Substring(0, 7)))"
           # 7-Zip, not Compress-Archive: Windows PowerShell 5.1's writes backslashes as path separators.
           Push-Location $pkg; 7z a -tzip -mx=9 ..\..\QuestToSpeechEngine.zip * | Out-Null; $code = $LASTEXITCODE; Pop-Location
           if ($code -ne 0) { throw "7z failed ($code)" }
           Get-Item QuestToSpeechEngine.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build the setup
+        run: '& tools\Build-Installer.ps1 -Engine pkg\QuestToSpeechEngine -Version $env:VERSION -Out setup'
+
+      - name: Sign the setup
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+          try { & tools\Sign-Release.ps1 -Pfx $pfx -Dir setup -Setup } finally { Remove-Item $pfx -ErrorAction SilentlyContinue }
 
       - name: Publish the test build
         if: github.ref_type != 'tag'
@@ -106,7 +125,7 @@ jobs:
           # GitHub's API fails now and then (HTTP 500): each attempt starts over, up to 4 times.
           for attempt in 1 2 3 4; do
             gh release delete test-build --cleanup-tag --yes 2>/dev/null || true
-            if gh release create test-build QuestToSpeechEngine.zip --prerelease \
+            if gh release create test-build QuestToSpeechEngine.zip setup/QuestToSpeechVoices-Setup.exe --prerelease \
                 --target "$GITHUB_SHA" --title "Test build (${GITHUB_SHA::7})" \
                 --notes "Built from ${GITHUB_SHA::7} by a manual run of the release workflow. Replaced by the next one; not a release."; then
               exit 0
@@ -119,5 +138,7 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          files: QuestToSpeechEngine.zip
+          files: |
+            QuestToSpeechEngine.zip
+            setup/QuestToSpeechVoices-Setup.exe
           generate_release_notes: true

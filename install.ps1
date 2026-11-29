@@ -11,16 +11,26 @@ models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
 registers the COM engine and one SAPI voice per styles\<model> folder (styles\<model>\model.txt = a shared group model): "StyleTTS2 <Model>" (token
 QuestToSpeech_st2_<model>). The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
 code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
+
+The setup (installer/QuestToSpeechVoices.iss) installs the files itself, then runs this script to do the rest:
+  install.ps1 -Register    # no copying: trust engine.cer (required), check the signatures, register the engine and
+                           # one voice per styles\<model> folder already in -App (all voices removed first, so the
+                           # tokens always match the folders)
+  install.ps1 -Unregister  # its uninstaller: the voices, the engine's COM class and the certificates, files kept
+-App (default C:\Program Files\StyleTTS2 Voices) is the install folder; -LogFile records the run (a transcript).
 #>
 # -MaxModels: models the engine keeps loaded at once in a process (least recently used unloaded first; 0 = unlimited).
 #   Default (-1, not written to the tokens): auto, a tenth of the PC's RAM / ~200 MB per model, at least 2 (16 GB -> 8).
 # -IdleMinutes: unload a model unused for this long (0 = never). Each loaded c5 model is ~195 MB in WoW; a reload ~0.55 s.
-param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15)
+param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15,
+      [switch]$Register, [switch]$Unregister, [string]$App = 'C:\Program Files\StyleTTS2 Voices', [string]$LogFile)
 $ErrorActionPreference = 'Stop'
-$Clsid  = '{6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}'
-$App    = 'C:\Program Files\StyleTTS2 Voices'
-# A dev build is in out\ beside this script; a release zip has the engine beside it.
-$Src    = if (Test-Path (Join-Path $PSScriptRoot 'out\st2sapi.dll')) { Join-Path $PSScriptRoot 'out' } else { $PSScriptRoot }
+# Run by the setup (-LogFile): the error goes in the log and the exit code is 1; run by hand, errors show as usual.
+if ($LogFile) { Start-Transcript -Path $LogFile -Force | Out-Null }
+trap { if ($LogFile) { Write-Host "ERROR: $_"; Stop-Transcript | Out-Null; exit 1 } else { break } }
+$Clsid  = '{6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}'  # the setup's uninstaller has a copy (installer/common.iss)
+# A dev build is in out\ beside this script; a release zip has the engine beside it; -Register: already in -App.
+$Src    = if ($Register) { $App } elseif (Test-Path (Join-Path $PSScriptRoot 'out\st2sapi.dll')) { Join-Path $PSScriptRoot 'out' } else { $PSScriptRoot }
 $Tokens = 'HKLM:\SOFTWARE\Microsoft\Speech\Voices\Tokens'
 $ClsKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
 
@@ -81,20 +91,26 @@ function Remove-ReleaseCertificate {
         if (Test-Path "$store\$t") { Remove-Item "$store\$t" }
     }
 }
-if ($Remove) {
+if ($Remove -or $Unregister) {
     Remove-OurCertificates
     Remove-ReleaseCertificate
-    if (Test-Path $App) { Remove-Item $App -Recurse -Force }
-    Write-Host 'StyleTTS2 voices removed.'
+    if ($Remove -and (Test-Path $App)) { Remove-Item $App -Recurse -Force }
+    Write-Host $(if ($Remove) { 'StyleTTS2 voices removed.' } else { 'StyleTTS2 voices unregistered (files kept).' })
+    if ($LogFile) { Stop-Transcript | Out-Null }
     return
 }
 
 if (-not (Test-Path (Join-Path $Src 'st2sapi.dll'))) { throw "no build at $Src" }
-New-Item -ItemType Directory -Force $App | Out-Null
-Remove-ReleaseCertificate  # the previous install's, if any (a dev build replacing a release, or a new certificate)
-Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav'
 $releaseCer = Join-Path $Src 'engine.cer'
-if (-not (Test-Path $releaseCer)) { Remove-Item (Join-Path $App 'engine.cer') -ErrorAction SilentlyContinue }
+if ($Register) {
+    # The setup has put the files in place: a setup only ever installs a release, signed with the kept certificate.
+    if (-not (Test-Path $releaseCer)) { throw "no engine.cer in ${App}: -Register is for a release (signed) install" }
+} else {
+    New-Item -ItemType Directory -Force $App | Out-Null
+    Remove-ReleaseCertificate  # the previous install's, if any (a dev build replacing a release, or a new certificate)
+    Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav'
+    if (-not (Test-Path $releaseCer)) { Remove-Item (Join-Path $App 'engine.cer') -ErrorAction SilentlyContinue }
+}
 
 # WoW only loads signed voice engines (and signed DLLs they load: libespeak-ng.dll; onnxruntime is Microsoft's).
 # As Spoken Players' Sign-Engine.ps1: a fresh self-signed code-signing certificate, trusted on this PC (Trusted Root
@@ -168,3 +184,4 @@ if (-not (Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction Silent
     Write-Warning "no voices in $App\styles: the engine is installed, but there is nothing to speak with yet"
 }
 Write-Host "Installed to $App. Test outside WoW:  & `"$PSCommandPath`" -Test"
+if ($LogFile) { Stop-Transcript | Out-Null }
