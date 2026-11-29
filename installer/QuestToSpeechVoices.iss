@@ -1,0 +1,872 @@
+; The StyleTTS2 voices' setup: QuestToSpeechVoices-Setup.exe. tools\Build-Installer.ps1 compiles it (see common.iss).
+;
+; It installs the engine (the signed release package: st2sapi.dll, onnxruntime, espeak-ng and its data, engine.cer,
+; install.ps1, licences) and the voices' small files (style files, model.txt, espeak.txt: installer\build\voices) to
+; C:\Program Files\StyleTTS2 Voices, where install.ps1 installs too; downloads the accent-group models (~160-190 MB
+; each) from Hugging Face (Source, at the commit Revision, each checked by its SHA-256), or takes them from a voices\
+; folder beside the setup; then runs install.ps1 -Register, which trusts engine.cer and registers the engine and one
+; Windows voice per styles\<voice> folder (all of them anew, so the tokens always match the folders).
+;
+; Voices installed already (by a setup or by install.ps1): it offers to update only what changed or to reinstall all.
+; voices-installed.txt in the install folder (written as files are installed: <sha256> <size> <file>) spares hashing
+; the models each time; without it (install.ps1's install) they are hashed once, on a progress page.
+
+#include "common.iss"
+; Source, Revision, Placeholder, GroupCount, VoiceCount, ModelCount, DownloadSize, DownloadBytes, and the voices'
+; small files ([Files]), as the build writes them.
+#include Build + "\voices.iss"
+
+[Setup]
+AppId={#AppId}
+AppName={#AppName}
+AppVersion={#Version}
+AppPublisher={#Publisher}
+VersionInfoVersion={#Version}
+UninstallDisplayName={#AppName}
+UninstallDisplayIcon={uninstallexe}
+; install.ps1's folder, always: the setup and install.ps1 each find the other's install there.
+DefaultDirName={commonpf64}\{#AppDirName}
+DisableDirPage=yes
+UsePreviousAppDir=no
+DisableProgramGroupPage=yes
+DisableWelcomePage=no
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+; WoW keeps the engine loaded: PrepareToInstall asks to close it, rather than Windows' Restart Manager.
+CloseApplications=no
+OutputBaseFilename={#SetupName}
+SetupIconFile=art\icon.ico
+WizardStyle=modern dark includetitlebar
+WizardImageFile=art\wizard.png
+WizardSmallImageFile=art\wizard-small.png
+Compression=lzma2/ultra64
+SolidCompression=yes
+; The models it downloads (InstallModels, not [Files] entries, so not counted otherwise).
+ExtraDiskSpaceRequired={#DownloadBytes}
+
+[Messages]
+SetupAppTitle={#AppName}
+SetupWindowTitle={#AppName}
+WelcomeLabel1=Quest To Speech: StyleTTS2 voices
+#if Placeholder
+WelcomeLabel2=TEST BUILD: its models' source is a placeholder (installer\voices-source.json), so it can only install models from a voices folder beside it.%n%nThis installs the StyleTTS2 voice engine and {#VoiceCount} voices ({#GroupCount} accent-group models, {#DownloadSize}) as Windows voices that World of Warcraft speaks with, for the Quest To Speech addon.%n%nAll voices are synthesised by AI (StyleTTS2, Breeze TTS).
+#else
+WelcomeLabel2=This installs the StyleTTS2 voice engine and {#VoiceCount} voices ({#GroupCount} accent-group models, {#DownloadSize}, downloaded from Hugging Face) as Windows voices that World of Warcraft speaks with, for the Quest To Speech addon.%n%nIf they are installed already, only the models that changed are downloaded.%n%nAll voices are synthesised by AI (StyleTTS2, Breeze TTS).
+#endif
+FinishedHeadingLabel=Your quest givers have a voice
+FinishedLabel=Start World of Warcraft with the Quest To Speech addon.%n%nWoW looks for voices when it starts: restart it if it was running.
+
+[Files]
+; The release package as the zip has it, but install.ps1 from this commit (the one that knows -Register).
+Source: "{#Engine}\*"; DestDir: "{app}"; Excludes: "install.ps1,*.obj,*.exp,*.lib,*.pdb,*.wav,st2say.exe,\models,\styles"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#RepoRoot}\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; (The voices' small files: in voices.iss.)
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\models"
+Type: filesandordirs; Name: "{app}\styles"
+Type: filesandordirs; Name: "{app}\downloads"
+Type: files; Name: "{app}\voices-installed.txt"
+Type: files; Name: "{app}\register.log"
+
+[UninstallRun]
+; The voices, the engine's COM class and the certificate it trusted (engine.cer), before the files go.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install.ps1"" -Unregister -App ""{app}"""; RunOnceId: "Unregister"; Flags: runhidden
+
+
+[Code]
+type
+  { A file of the voices (installer\voices-info.txt), and what is installed in its place. }
+  TVoiceFile = record
+    Group: String;      { its accent group (folder on Hugging Face) }
+    Path: String;       { on Hugging Face: <group>/<model>.onnx, <group>/styles/<voice>/<file> }
+    Dest: String;       { in the install folder: models\<model>.onnx, styles\<voice>\<file> }
+    Hash: String;       { SHA-256 }
+    Size: Int64;
+    Model: Boolean;     { a model, downloaded; else a small file this setup holds }
+    Installed: String;  { the installed file's SHA-256 ('' none, '-' unreadable), by Scan }
+    InstalledSize: Integer;
+  end;
+
+const
+  ManifestName = 'voices-installed.txt';
+
+var
+  VoiceFiles: array of TVoiceFile;
+  VoiceGroups: TStringList;  { accent groups, in order }
+  VoiceDirs: TStringList;    { the voices (styles\<voice>) this setup installs }
+  SmallDests: TStringList;   { every small file's Dest }
+  Unlisted: TStringList;     { installed and not in this setup: 'models\<x>.onnx', 'styles\<voice>' }
+  VoicesInstalled: Boolean;  { models or voices in the install folder when the setup started }
+  Scanned: Boolean;
+  ModePage: TInputOptionWizardPage;
+  RemoveOldBox: TNewCheckBox;
+  StatusMemo: TNewMemo;
+  SourceLabel: TNewStaticText;  { on the installing page: where the model being installed comes from }
+  DownloadingName, DownloadingCount: String;  { for DownloadProgress: "british", "2 of 9" }
+
+function AppPath: String;
+begin
+  Result := ExpandConstant('{commonpf64}\{#AppDirName}');
+end;
+
+function InstalledPath(Dest: String): String;
+begin
+  Result := AppPath + '\' + Dest;
+end;
+
+function Backslashed(S: String): String;
+var
+  T: String;
+begin
+  T := S;
+  StringChangeEx(T, '/', '\', True);
+  Result := T;
+end;
+
+procedure AddFile(Group, Path, Dest, Hash: String; Size: Int64; Model: Boolean);
+var
+  N, Slash: Integer;
+  Voice: String;
+begin
+  N := GetArrayLength(VoiceFiles);
+  SetArrayLength(VoiceFiles, N + 1);
+  VoiceFiles[N].Group := Group;
+  VoiceFiles[N].Path := Path;
+  VoiceFiles[N].Dest := Dest;
+  VoiceFiles[N].Hash := Lowercase(Hash);
+  VoiceFiles[N].Size := Size;
+  VoiceFiles[N].Model := Model;
+  VoiceFiles[N].Installed := '';
+  VoiceFiles[N].InstalledSize := 0;
+  if VoiceGroups.IndexOf(Group) < 0 then VoiceGroups.Add(Group);
+  if not Model then begin
+    SmallDests.Add(Dest);
+    { styles\<voice>\<file> }
+    Voice := Copy(Dest, Length('styles\') + 1, Length(Dest));
+    Slash := Pos('\', Voice);
+    if Slash > 0 then Voice := Copy(Voice, 1, Slash - 1);
+    if VoiceDirs.IndexOf(Voice) < 0 then VoiceDirs.Add(Voice);
+  end;
+end;
+
+{ AddVoiceFiles: an AddFile per file, as the build writes them. }
+#include Build + "\voices-code.iss"
+
+{ Where a model is downloaded from: its file on Hugging Face, at the commit the setup was built with. }
+function ModelUrl(I: Integer): String;
+begin
+  Result := '{#Source}/resolve/{#Revision}/' + VoiceFiles[I].Path;
+end;
+
+{ Where a model is taken from instead, when it is there (and is the published file): a voices folder beside the setup. }
+function BesidePath(I: Integer): String;
+begin
+  Result := ExpandConstant('{src}\voices\') + Backslashed(VoiceFiles[I].Path);
+end;
+
+{ Where a model waits until every model is here: kept if the setup stops, for the next one to use. }
+function StagePath(I: Integer): String;
+begin
+  Result := AppPath + '\downloads\' + Backslashed(VoiceFiles[I].Path);
+end;
+
+function HashOk(FileName, Hash: String): Boolean;
+begin
+  Result := False;
+  if not FileExists(FileName) then Exit;
+  try
+    Result := CompareText(GetSHA256OfFile(FileName), Hash) = 0;
+  except
+    Log('Hashing ' + FileName + ' failed: ' + GetExceptionMessage);
+  end;
+end;
+
+{ Whether the install folder has models or voices (by install.ps1 or a setup). }
+function DetectVoices: Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FindFirst(AppPath + '\models\*.onnx', Found) then begin
+    Result := True;
+    FindClose(Found);
+  end;
+  if (not Result) and FindFirst(AppPath + '\styles\*', Found) then
+    try
+      repeat
+        if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and (Found.Name <> '.') and (Found.Name <> '..') then
+          Result := True;
+      until Result or not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+end;
+
+{ Whether there are voices installed and this setup has voices of its own (an engine-only setup leaves them alone). }
+function CanChoose: Boolean;
+begin
+  Result := VoicesInstalled and (GetArrayLength(VoiceFiles) > 0);
+end;
+
+function FullReinstall: Boolean;
+begin
+  Result := CanChoose and ModePage.Values[1];
+end;
+
+{ Whether the installed models and voices this setup does not have are removed. }
+function RemoveOld: Boolean;
+begin
+  Result := CanChoose and (FullReinstall or RemoveOldBox.Checked);
+end;
+
+{ The hash voices-installed.txt has for a file, if its size still matches: '' when none. }
+function ManifestHash(Manifest: TStringList; Dest: String; Size: Integer): String;
+var
+  I, Tab: Integer;
+  Line, Hash, Rest: String;
+begin
+  Result := '';
+  for I := 0 to Manifest.Count - 1 do begin
+    Line := Manifest[I];
+    Tab := Pos(#9, Line);
+    if (Tab = 0) or (Copy(Line, 1, 1) = '#') then Continue;
+    Hash := Copy(Line, 1, Tab - 1);
+    Rest := Copy(Line, Tab + 1, Length(Line));
+    Tab := Pos(#9, Rest);
+    if Tab = 0 then Continue;
+    if (CompareText(Copy(Rest, Tab + 1, Length(Rest)), Dest) = 0) and (StrToIntDef(Copy(Rest, 1, Tab - 1), -1) = Size) then begin
+      Result := Hash;
+      Exit;
+    end;
+  end;
+end;
+
+procedure SaveManifest;
+var
+  Lines: TStringList;
+  I: Integer;
+begin
+  ForceDirectories(AppPath);
+  Lines := TStringList.Create;
+  try
+    Lines.Add('# The voice files the Quest To Speech StyleTTS2 Voices setup installed: <sha256> <size> <file>, tab-separated.');
+    Lines.Add('# The next setup reads it to download only the models that changed.');
+    for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+      if (VoiceFiles[I].Installed <> '') and (VoiceFiles[I].Installed <> '-') then
+        Lines.Add(VoiceFiles[I].Installed + #9 + IntToStr(VoiceFiles[I].InstalledSize) + #9 + VoiceFiles[I].Dest);
+    Lines.SaveToFile(AppPath + '\' + ManifestName);
+  finally
+    Lines.Free;
+  end;
+end;
+
+{ The installed models and voices this setup does not have. }
+procedure FindUnlisted;
+var
+  Found: TFindRec;
+  I: Integer;
+  Listed: Boolean;
+begin
+  Unlisted.Clear;
+  if FindFirst(AppPath + '\models\*.onnx', Found) then
+    try
+      repeat
+        Listed := False;
+        for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+          if VoiceFiles[I].Model and (CompareText(VoiceFiles[I].Dest, 'models\' + Found.Name) = 0) then Listed := True;
+        if not Listed then Unlisted.Add('models\' + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+  if FindFirst(AppPath + '\styles\*', Found) then
+    try
+      repeat
+        if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and (Found.Name <> '.') and (Found.Name <> '..') and
+           (VoiceDirs.IndexOf(Found.Name) < 0) then
+          Unlisted.Add('styles\' + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+end;
+
+{ What is installed in place of each file: the models' hashes from voices-installed.txt (when their size matches),
+  else hashed (the models a model at a time on a progress page when Page: a few seconds); the small files hashed. }
+procedure Scan(ShowProgress: Boolean);
+var
+  Manifest: TStringList;
+  Pending: array of Integer;
+  I, N, Size, Models: Integer;
+  Page: TOutputProgressWizardPage;
+begin
+  if Scanned then Exit;
+  Scanned := True;
+  Manifest := TStringList.Create;
+  try
+    if FileExists(AppPath + '\' + ManifestName) then
+      try
+        Manifest.LoadFromFile(AppPath + '\' + ManifestName);
+      except
+        Log('Reading ' + ManifestName + ' failed: ' + GetExceptionMessage);
+      end;
+    N := 0;
+    Models := 0;
+    for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+      if FileSize(InstalledPath(VoiceFiles[I].Dest), Size) then begin
+        VoiceFiles[I].InstalledSize := Size;
+        if VoiceFiles[I].Model then VoiceFiles[I].Installed := ManifestHash(Manifest, VoiceFiles[I].Dest, Size);
+        if VoiceFiles[I].Installed = '' then begin
+          SetArrayLength(Pending, N + 1);
+          Pending[N] := I;
+          N := N + 1;
+          if VoiceFiles[I].Model then Models := Models + 1;
+        end;
+      end;
+  finally
+    Manifest.Free;
+  end;
+  Page := nil;
+  if ShowProgress and (Models > 0) then begin
+    Page := CreateOutputProgressPage('Checking the installed voices', 'Only the models that changed are downloaded again.');
+    Page.Show;
+  end;
+  try
+    for I := 0 to N - 1 do begin
+      if Page <> nil then begin
+        Page.SetText('Checking ' + VoiceFiles[Pending[I]].Dest + '...', IntToStr(I + 1) + ' of ' + IntToStr(N));
+        Page.SetProgress(I, N);
+      end;
+      try
+        VoiceFiles[Pending[I]].Installed := Lowercase(GetSHA256OfFile(InstalledPath(VoiceFiles[Pending[I]].Dest)));
+      except
+        Log('Hashing ' + VoiceFiles[Pending[I]].Dest + ' failed: ' + GetExceptionMessage);
+        VoiceFiles[Pending[I]].Installed := '-';
+      end;
+    end;
+  finally
+    if Page <> nil then Page.Hide;
+  end;
+  FindUnlisted;
+  { What was found, for the next setup (only if there is an install: a fresh one writes it as it installs). }
+  if VoicesInstalled and (N > 0) then SaveManifest;
+end;
+
+function Changed(I: Integer): Boolean;
+begin
+  Result := CompareText(VoiceFiles[I].Installed, VoiceFiles[I].Hash) <> 0;
+end;
+
+function NeedsModel(I: Integer): Boolean;
+begin
+  Result := VoiceFiles[I].Model and (FullReinstall or Changed(I));
+end;
+
+{ A group as installed: 'new', 'unchanged' or 'changed (model, 3 voice files)'. }
+function GroupStatus(Group: String): String;
+var
+  I, Models, Small: Integer;
+  Any: Boolean;
+begin
+  Any := False;
+  Models := 0;
+  Small := 0;
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+    if VoiceFiles[I].Group = Group then begin
+      if VoiceFiles[I].Installed <> '' then Any := True;
+      if Changed(I) then
+        if VoiceFiles[I].Model then Models := Models + 1 else Small := Small + 1;
+    end;
+  if not Any then Result := 'new'
+  else if Models + Small = 0 then Result := 'unchanged'
+  else begin
+    Result := '';
+    if Models = 1 then Result := 'model'
+    else if Models > 1 then Result := IntToStr(Models) + ' model files';
+    if (Models > 0) and (Small > 0) then Result := Result + ', ';
+    if Small = 1 then Result := Result + '1 voice file'
+    else if Small > 1 then Result := Result + IntToStr(Small) + ' voice files';
+    Result := 'changed (' + Result + ')';
+  end;
+end;
+
+function MB(Bytes: Int64): String;
+begin
+  Result := IntToStr((Bytes + 524288) div 1048576) + ' MB';
+end;
+
+{ The models to download (Full: all of them) and their size. }
+procedure CountDownloads(Full: Boolean; var Count: Integer; var Bytes: Int64);
+var
+  I: Integer;
+begin
+  Count := 0;
+  Bytes := 0;
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+    if VoiceFiles[I].Model and (Full or Changed(I)) then begin
+      Count := Count + 1;
+      Bytes := Bytes + VoiceFiles[I].Size;
+    end;
+end;
+
+{ Each group as installed, and what is installed that this setup does not have. }
+function StatusText(Space, NewLine: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to VoiceGroups.Count - 1 do
+    Result := Result + Space + VoiceGroups[I] + ': ' + GroupStatus(VoiceGroups[I]) + NewLine;
+  if Unlisted.Count > 0 then begin
+    Result := Result + NewLine + 'Installed, not in this setup:' + NewLine;
+    for I := 0 to Unlisted.Count - 1 do Result := Result + Space + Unlisted[I] + NewLine;
+  end;
+end;
+
+procedure ModeChanged(Sender: TObject);
+begin
+  RemoveOldBox.Enabled := ModePage.Values[0];
+end;
+
+procedure CreateModePage;
+begin
+  ModePage := CreateInputOptionPage(wpWelcome, 'Voices installed already',
+    'Update them, or install them all again?',
+    'StyleTTS2 voices are installed on this PC already. The list below compares them with this setup''s.',
+    True, False);
+  ModePage.Add('Update: download only the models that changed or are new (recommended)');
+  ModePage.Add('Full reinstall: remove every installed voice, then download all the models again');
+  ModePage.CheckListBox.Height := ScaleY(50);
+  ModePage.CheckListBox.OnClickCheck := @ModeChanged;
+  RemoveOldBox := TNewCheckBox.Create(ModePage);
+  RemoveOldBox.Parent := ModePage.Surface;
+  RemoveOldBox.Left := ScaleX(16);
+  RemoveOldBox.Top := ModePage.CheckListBox.Top + ModePage.CheckListBox.Height + ScaleY(2);
+  RemoveOldBox.Width := ModePage.SurfaceWidth - ScaleX(16);
+  RemoveOldBox.Height := ScaleY(17);
+  RemoveOldBox.Caption := 'Also remove the installed voices this setup does not have';
+  StatusMemo := TNewMemo.Create(ModePage);
+  StatusMemo.Parent := ModePage.Surface;
+  StatusMemo.Left := 0;
+  StatusMemo.Top := RemoveOldBox.Top + RemoveOldBox.Height + ScaleY(8);
+  StatusMemo.Width := ModePage.SurfaceWidth;
+  StatusMemo.Height := ModePage.SurfaceHeight - StatusMemo.Top;
+  StatusMemo.ReadOnly := True;
+  StatusMemo.ScrollBars := ssVertical;
+  { /MODE=full and /KEEPOLD=1 for a silent install; an update that removes what it does not have otherwise (but a
+    placeholder build, with only the models beside it, keeps them). }
+  ModePage.Values[1] := CompareText(ExpandConstant('{param:Mode|update}'), 'full') = 0;
+  ModePage.Values[0] := not ModePage.Values[1];
+  RemoveOldBox.Checked := (ExpandConstant('{param:KeepOld|0}') <> '1') and ({#Placeholder} = 0);
+  ModeChanged(nil);
+end;
+
+{ On the installing page, under the progress bar: where the model being installed comes from. }
+procedure CreateSourceLabel;
+begin
+  SourceLabel := TNewStaticText.Create(WizardForm);
+  SourceLabel.Parent := WizardForm.InstallingPage;
+  SourceLabel.Left := WizardForm.ProgressGauge.Left;
+  SourceLabel.Top := WizardForm.ProgressGauge.Top + WizardForm.ProgressGauge.Height + ScaleY(16);
+  SourceLabel.Width := WizardForm.ProgressGauge.Width;
+  SourceLabel.AutoSize := False;
+  SourceLabel.Height := ScaleY(80);
+  SourceLabel.WordWrap := True;
+  SourceLabel.Caption := '';
+end;
+
+function InitializeSetup: Boolean;
+begin
+  VoiceGroups := TStringList.Create;
+  VoiceDirs := TStringList.Create;
+  SmallDests := TStringList.Create;
+  Unlisted := TStringList.Create;
+  AddVoiceFiles;
+  Result := True;
+end;
+
+procedure InitializeWizard;
+begin
+  VoicesInstalled := DetectVoices;
+  CreateModePage;
+  CreateSourceLabel;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = ModePage.ID) and not CanChoose;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Count, FullCount: Integer;
+  Bytes, FullBytes: Int64;
+begin
+  if CurPageID = ModePage.ID then begin
+    Scan(False);
+    CountDownloads(False, Count, Bytes);
+    CountDownloads(True, FullCount, FullBytes);
+    RemoveOldBox.Visible := Unlisted.Count > 0;
+    StatusMemo.Text := 'Voice groups, compared with what is installed:' + #13#10 + StatusText('  ', #13#10) + #13#10 +
+      'Update downloads ' + IntToStr(Count) + ' of the ' + IntToStr(FullCount) + ' models (' + MB(Bytes) +
+      '); a full reinstall downloads them all (' + MB(FullBytes) + ').';
+  end;
+end;
+
+function CreateFileW(Name: String; Access, Share, Security, Disposition, Flags, Template: Cardinal): Integer;
+  external 'CreateFileW@kernel32.dll stdcall';
+function SetEnvironmentVariableW(Name: String; Value: Cardinal): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+{ For the Windows PowerShell this setup runs: no PSModulePath, so it uses its own modules. One inherited from
+  PowerShell 7 (a setup started from a pwsh terminal) lists PowerShell 7's first, and Windows PowerShell then fails to
+  load Import-Certificate and Get-AuthenticodeSignature. }
+procedure ClearPSModulePath;
+begin
+  SetEnvironmentVariableW('PSModulePath', 0);
+end;
+function CloseHandle(Handle: Integer): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+{ Whether a program has the engine loaded (WoW, while it runs): Windows lets no one open a DLL for writing while it is
+  loaded somewhere. Asked at once, of the file itself. }
+function EngineInUse: Boolean;
+var
+  Handle: Integer;
+begin
+  Result := False;
+  if not FileExists(AppPath + '\st2sapi.dll') then Exit;
+  { GENERIC_WRITE, any sharing, OPEN_EXISTING }
+  Handle := CreateFileW(AppPath + '\st2sapi.dll', $40000000, 7, 0, 3, 0, 0);
+  if Handle = -1 then
+    Result := DLLGetLastError <> 2  { not ERROR_FILE_NOT_FOUND: in use (or locked) }
+  else
+    CloseHandle(Handle);
+end;
+
+function EngineFree: Boolean;
+begin
+  Result := True;
+  while EngineInUse do
+    if SuppressibleMsgBox('Please close World of Warcraft first: it has the voices loaded (or another program ' +
+                          'speaking with them does).', mbInformation, MB_OKCANCEL, IDCANCEL) = IDCANCEL then begin
+      Result := False;
+      Exit;
+    end;
+end;
+
+{ Next on the welcome page: what is installed, compared (hashing the models only when there is no record of them);
+  Install: WoW closed. }
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = wpWelcome then Scan(True)
+  else if CurPageID = wpReady then Result := EngineFree;
+end;
+
+{ The Ready page: what happens to each group, and every file the setup downloads, by its whole address. }
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo,
+                         MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  I: Integer;
+  Downloads, Beside, Kept: String;
+begin
+  Scan(False);
+  Result := 'Install folder:' + NewLine + Space + AppPath + NewLine + NewLine;
+  if {#Placeholder} = 1 then
+    Result := Result + 'TEST BUILD: the models'' source is a placeholder; only models in a voices folder beside this ' +
+      'setup can be installed.' + NewLine + NewLine;
+  if CanChoose then begin
+    if FullReinstall then Result := Result + 'Full reinstall: every installed voice is removed first.' + NewLine + NewLine
+    else Result := Result + 'Update: only the models that changed or are new are downloaded.' + NewLine + NewLine;
+  end;
+  if VoiceGroups.Count = 0 then
+    Result := Result + 'This setup has no voices: it installs the engine only, and keeps the installed voices.' + NewLine + NewLine
+  else begin
+    Result := Result + 'Voice groups:' + NewLine;
+    for I := 0 to VoiceGroups.Count - 1 do
+      Result := Result + Space + VoiceGroups[I] + ': ' + GroupStatus(VoiceGroups[I]) + NewLine;
+    Result := Result + NewLine;
+  end;
+  Downloads := '';
+  Beside := '';
+  Kept := '';
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+    if VoiceFiles[I].Model then begin
+      if not NeedsModel(I) then Kept := Kept + Space + VoiceFiles[I].Dest + NewLine
+      else if FileExists(BesidePath(I)) then Beside := Beside + Space + VoiceFiles[I].Path + NewLine
+      { The group first: the addresses differ only at their end, past the page's edge. }
+      else Downloads := Downloads + Space + VoiceFiles[I].Group + ':  ' + ModelUrl(I) + '  (' + MB(VoiceFiles[I].Size) + ')' + NewLine;
+    end;
+  if Downloads <> '' then
+    Result := Result + 'Downloads, from Hugging Face (commit ' + Copy('{#Revision}', 1, 7) + '):' + NewLine + Downloads + NewLine;
+  if Beside <> '' then
+    Result := Result + 'From the voices folder beside this setup:' + NewLine + Beside + NewLine;
+  if Kept <> '' then
+    Result := Result + 'Installed already and unchanged, kept:' + NewLine + Kept + NewLine;
+  if Unlisted.Count > 0 then begin
+    if RemoveOld then Result := Result + 'Removed (not in this setup):' + NewLine
+    else Result := Result + 'Kept (not in this setup):' + NewLine;
+    for I := 0 to Unlisted.Count - 1 do Result := Result + Space + Unlisted[I] + NewLine;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  if EngineFree then Result := ''
+  else Result := 'World of Warcraft still has the voices loaded. Close it, then run this setup again.';
+end;
+
+{ While a model downloads: how far it is, under the progress bar. }
+function DownloadProgress(const Url, FileName: String; const Progress, ProgressMax: Int64): Boolean;
+var
+  Text: String;
+begin
+  Text := 'Downloading the ' + DownloadingName + ' model (' + DownloadingCount + '): ' + IntToStr(Progress div 1048576);
+  if ProgressMax > 0 then Text := Text + ' of ' + IntToStr(ProgressMax div 1048576);
+  SourceLabel.Caption := Text + ' MB' + #13#10 + Url;
+  Result := True;
+end;
+
+function MoveInto(From, Dest: String): Boolean;
+begin
+  ForceDirectories(ExtractFileDir(Dest));
+  DeleteFile(Dest);
+  Result := RenameFile(From, Dest);
+  if not Result then begin
+    Result := FileCopy(From, Dest, False);
+    if Result then DeleteFile(From);
+  end;
+end;
+
+{ One model into the downloads folder, checked against its SHA-256: there already from a setup that stopped, else from
+  the voices folder beside the setup, else downloaded. A failed download is tried again, 5 times in all, waiting a
+  little longer each time; then the player is asked whether to keep trying. False: they chose to stop. }
+function StageModel(I: Integer): Boolean;
+var
+  Attempt: Integer;
+  Done: Boolean;
+  Staged, TempName, Error: String;
+begin
+  Result := True;
+  Staged := StagePath(I);
+  if HashOk(Staged, VoiceFiles[I].Hash) then begin
+    Log('Downloaded already: ' + Staged);
+    Exit;
+  end;
+  DeleteFile(Staged);
+  ForceDirectories(ExtractFileDir(Staged));
+  if FileExists(BesidePath(I)) then begin
+    SourceLabel.Caption := 'Copying the ' + DownloadingName + ' model from the voices folder beside this setup:' + #13#10 + BesidePath(I);
+    if FileCopy(BesidePath(I), Staged, False) and HashOk(Staged, VoiceFiles[I].Hash) then Exit;
+    Log('Not the published file (or not readable), downloading instead: ' + BesidePath(I));
+    DeleteFile(Staged);
+  end;
+  TempName := VoiceFiles[I].Path;
+  StringChangeEx(TempName, '/', '_', True);
+  Log('Downloading ' + ModelUrl(I));
+  Attempt := 0;
+  Done := False;
+  while not Done do begin
+    Attempt := Attempt + 1;
+    DeleteFile(ExpandConstant('{tmp}\') + TempName);
+    try
+      DownloadTemporaryFile(ModelUrl(I), TempName, VoiceFiles[I].Hash, @DownloadProgress);
+      Done := True;
+    except
+      Error := GetExceptionMessage;
+      Log('Downloading ' + VoiceFiles[I].Path + ', attempt ' + IntToStr(Attempt) + ', failed: ' + Error);
+    end;
+    if not Done then begin
+      if Attempt < 5 then begin
+        SourceLabel.Caption := 'Downloading the ' + DownloadingName + ' model failed: ' + Error + #13#10 +
+          'Trying again in ' + IntToStr(Attempt * 2) + ' seconds (attempt ' + IntToStr(Attempt + 1) + ' of 5)...';
+        Sleep(Attempt * 2000);
+      end else begin
+        if SuppressibleMsgBox('The ' + DownloadingName + ' model could not be downloaded, 5 times over:' + #13#10#13#10 +
+             Error + #13#10#13#10 + 'Check your internet connection, then click Retry to keep trying, or Cancel ' +
+             'to stop (nothing is changed; the models downloaded so far are kept for the next run of the setup).',
+             mbError, MB_RETRYCANCEL, IDCANCEL) = IDCANCEL then begin
+          Result := False;
+          Exit;
+        end;
+        Attempt := 0;
+      end;
+    end;
+  end;
+  if not MoveInto(ExpandConstant('{tmp}\') + TempName, Staged) then RaiseException('Could not save ' + Staged);
+end;
+
+{ The engine's per-user cache of a model's optimised graph (%LOCALAPPDATA%\StyleTTS2 Voices\<model>.onnx.<key>.ort,
+  ~200 MB): of no use once the model is replaced or gone (the engine would only make a new one beside it). }
+procedure DeleteOrtCaches(Dest: String);
+var
+  Dir: String;
+  Found: TFindRec;
+begin
+  Dir := ExpandConstant('{localappdata}\StyleTTS2 Voices\');
+  if FindFirst(Dir + ExtractFileName(Dest) + '.*.ort', Found) then
+    try
+      repeat
+        DeleteFile(Dir + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+end;
+
+{ Files in this setup's voice folders that it does not have (a speaker dropped since): gone. }
+procedure RemoveStaleVoiceFiles;
+var
+  I: Integer;
+  Found: TFindRec;
+  Dir: String;
+begin
+  for I := 0 to VoiceDirs.Count - 1 do begin
+    Dir := 'styles\' + VoiceDirs[I] + '\';
+    if FindFirst(InstalledPath(Dir + '*'), Found) then
+      try
+        repeat
+          if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0) and (SmallDests.IndexOf(Dir + Found.Name) < 0) then begin
+            Log('Removing ' + Dir + Found.Name + ' (not in this setup)');
+            DeleteFile(InstalledPath(Dir + Found.Name));
+          end;
+        until not FindNext(Found);
+      finally
+        FindClose(Found);
+      end;
+  end;
+end;
+
+{ Every model needed (all of them for a full reinstall; else those not installed as published) into the downloads
+  folder first; only then is anything installed changed: a stopped setup leaves the voices as they were. Then the old
+  voices removed (all of them for a full reinstall), and the models moved into place, each recorded in
+  voices-installed.txt. The small files follow as [Files] entries; ssPostInstall registers the voices. }
+procedure InstallModels;
+var
+  Pending: array of Boolean;
+  I, Count, Index: Integer;
+  Found: TFindRec;
+begin
+  Scan(False);
+  SetArrayLength(Pending, GetArrayLength(VoiceFiles));
+  Count := 0;
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do begin
+    Pending[I] := NeedsModel(I);
+    if Pending[I] then Count := Count + 1;
+  end;
+  Index := 0;
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+    if Pending[I] then begin
+      Index := Index + 1;
+      DownloadingName := VoiceFiles[I].Group;
+      DownloadingCount := IntToStr(Index) + ' of ' + IntToStr(Count);
+      WizardForm.StatusLabel.Caption := 'Getting the voice models (' + DownloadingCount + ')...';
+      if not StageModel(I) then Abort;
+    end;
+
+  WizardForm.StatusLabel.Caption := 'Putting the voice models in place...';
+  SourceLabel.Caption := '';
+  if FullReinstall then begin
+    if FindFirst(AppPath + '\models\*.onnx', Found) then
+      try
+        repeat
+          DeleteOrtCaches('models\' + Found.Name);
+        until not FindNext(Found);
+      finally
+        FindClose(Found);
+      end;
+    DelTree(AppPath + '\models', True, True, True);
+    DelTree(AppPath + '\styles', True, True, True);
+    for I := 0 to GetArrayLength(VoiceFiles) - 1 do VoiceFiles[I].Installed := '';
+    SaveManifest;
+  end else if RemoveOld then
+    for I := 0 to Unlisted.Count - 1 do begin
+      Log('Removing ' + Unlisted[I] + ' (not in this setup)');
+      if Copy(Unlisted[I], 1, 7) = 'models\' then begin
+        DeleteOrtCaches(Unlisted[I]);
+        DeleteFile(InstalledPath(Unlisted[I]));
+      end else
+        DelTree(InstalledPath(Unlisted[I]), True, True, True);
+    end;
+  RemoveStaleVoiceFiles;
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+    if Pending[I] then begin
+      DeleteOrtCaches(VoiceFiles[I].Dest);
+      if not MoveInto(StagePath(I), InstalledPath(VoiceFiles[I].Dest)) then
+        RaiseException('Could not install ' + InstalledPath(VoiceFiles[I].Dest));
+      VoiceFiles[I].Installed := VoiceFiles[I].Hash;
+      VoiceFiles[I].InstalledSize := VoiceFiles[I].Size;
+      SaveManifest;
+    end;
+  DelTree(AppPath + '\downloads', True, True, True);
+end;
+
+{ install.ps1 -Register: trusts engine.cer, checks the DLLs' signatures, registers the engine's COM class and one
+  Windows voice per styles\<voice> folder (all removed first, so after an update they match the folders exactly).
+  /MAXMODELS=n and /IDLEMINUTES=n on the setup's command line are passed on (default: install.ps1's auto and 15). }
+procedure RegisterVoices;
+var
+  Params: String;
+  MaxModels, IdleMinutes, Code: Integer;
+begin
+  WizardForm.StatusLabel.Caption := 'Registering the voices with Windows...';
+  MaxModels := StrToIntDef(ExpandConstant('{param:MaxModels|-1}'), -1);
+  IdleMinutes := StrToIntDef(ExpandConstant('{param:IdleMinutes|15}'), 15);
+  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + AppPath + '\install.ps1" -Register -App "' + AppPath +
+            '" -LogFile "' + AppPath + '\register.log" -IdleMinutes ' + IntToStr(IdleMinutes);
+  if MaxModels >= 0 then Params := Params + ' -MaxModels ' + IntToStr(MaxModels);
+  ClearPSModulePath;
+  Log('powershell.exe ' + Params);
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, AppPath, SW_HIDE,
+              ewWaitUntilTerminated, Code) then
+    SuppressibleMsgBox('Could not run PowerShell to register the voices (' + SysErrorMessage(Code) + ').',
+                       mbError, MB_OK, IDOK)
+  else if Code <> 0 then
+    SuppressibleMsgBox('Registering the voices with Windows failed (exit code ' + IntToStr(Code) + '): see ' +
+                       AppPath + '\register.log, then run this setup again.', mbError, MB_OK, IDOK)
+  else
+    Log('Voices registered (' + AppPath + '\register.log)');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  I: Integer;
+begin
+  if CurStep = ssInstall then
+    InstallModels
+  else if CurStep = ssPostInstall then begin
+    SourceLabel.Caption := '';
+    for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+      if not VoiceFiles[I].Model then begin
+        VoiceFiles[I].Installed := VoiceFiles[I].Hash;
+        VoiceFiles[I].InstalledSize := VoiceFiles[I].Size;
+      end;
+    SaveManifest;
+    RegisterVoices;
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := EngineFree;
+  ClearPSModulePath;  { for [UninstallRun]'s install.ps1 -Unregister }
+end;
+
+{ After uninstalling, in case install.ps1 -Unregister could not run: no voice or COM class left pointing at the
+  engine that is gone. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Names: TArrayOfString;
+  I: Integer;
+begin
+  if CurUninstallStep <> usPostUninstall then Exit;
+  if RegGetSubkeyNames(HKLM64, '{#Tokens}', Names) then
+    for I := 0 to GetArrayLength(Names) - 1 do
+      if CompareText(Copy(Names[I], 1, Length('{#TokenPrefix}')), '{#TokenPrefix}') = 0 then
+        RegDeleteKeyIncludingSubkeys(HKLM64, '{#Tokens}\' + Names[I]);
+  RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}');
+end;
