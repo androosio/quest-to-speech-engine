@@ -1,5 +1,5 @@
-"""The installer's pictures, in the website's colours: the tall image of its first and last page
-(wizard.png), the emblem at the top of the others (wizard-small.png) and the icon (icon.ico). They are
+"""The installer's pictures, in the website's colours and typeface: the tall image of its first and last page
+(wizard.png and wizard-<width>.png, one per display scale), the emblem at the top of the others (wizard-small.png) and the icon (icon.ico). They are
 committed; run this (any Python with Pillow) only to change them."""
 import random
 from pathlib import Path
@@ -9,13 +9,6 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 HERE = Path(__file__).parent
 NIGHT, STONE = (7, 7, 10), (29, 26, 21)
 GOLD, GOLD_DEEP, EMBER, PARCHMENT = (242, 198, 90), (184, 134, 46), (255, 122, 47), (236, 224, 195)
-# A bold serif: Georgia on Windows, else one Linux has.
-FONTS = ("C:/Windows/Fonts/georgiab.ttf", "/usr/share/fonts/noto/NotoSerifDisplay-Bold.ttf",
-         "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf")
-FONT = next((f for f in FONTS if Path(f).exists()), None)
-if FONT is None:
-    raise SystemExit(f"none of these fonts is installed: {', '.join(FONTS)}")
-
 
 def bubble(k, inset=0.0):
     """A speech bubble in the emblem's 40-unit square (scaled by k), its tail at the lower left:
@@ -50,43 +43,66 @@ def glow(base, center, radius, colour, strength):
     base.alpha_composite(layer.filter(ImageFilter.GaussianBlur(radius / 2)))
 
 
-def wizard(width=410, height=785):
+# The setup's tall image is shown 164 x 314 at 100 % display scale and larger at higher scales; Inno Setup
+# picks the file nearest the scale, so each is drawn at its own size and the name never gets shrunk.
+WIZARD_SIZES = ((164, 314), (205, 392), (246, 471), (328, 628), (410, 785))
+# The site's typeface (Nunito, SIL Open Font License: OFL-Nunito.txt), heavy and rounded, readable when small.
+NUNITO = HERE / "Nunito.ttf"
+
+
+def nunito(size, weight=b"Black"):
+    font = ImageFont.truetype(str(NUNITO), size)
+    font.set_variation_by_name(weight)
+    return font
+
+
+def wizard(width, height):
+    u = width / 164  # layout in units of the 100 % image
     img = Image.new("RGBA", (width, height), NIGHT + (255,))
     d = ImageDraw.Draw(img)
     for y in range(height):  # stone at the top fading to night
         t = y / height
         d.line([(0, y), (width, y)], fill=tuple(int(STONE[i] * (1 - t) + NIGHT[i] * t) for i in range(3)))
-    glow(img, (width // 2, int(height * 0.3)), width * 0.55, EMBER, 70)
+    glow(img, (width // 2, int(height * 0.27)), width * 0.5, EMBER, 60)
     rng = random.Random(7)
     sparks = Image.new("RGBA", img.size, (0, 0, 0, 0))
     sd = ImageDraw.Draw(sparks)
-    for _ in range(46):  # embers drifting up
-        x, y, r = rng.uniform(0, width), rng.uniform(height * 0.25, height), rng.uniform(1.2, 3.2)
-        if 0.12 * width < x < 0.88 * width and 0.5 * height < y < 0.77 * height:
-            continue  # not over the name
-        sd.ellipse([x - r, y - r, x + r, y + r], fill=EMBER + (int(rng.uniform(90, 230)),))
-    img.alpha_composite(sparks.filter(ImageFilter.GaussianBlur(1.2)))
+    for _ in range(26):  # a few embers drifting up, kept off the name
+        x, y, r = rng.uniform(0, width), rng.uniform(height * 0.08, height), rng.uniform(0.5, 1.2) * u
+        if 0.46 * height < y < 0.8 * height:
+            continue
+        sd.ellipse([x - r, y - r, x + r, y + r], fill=EMBER + (int(rng.uniform(80, 200)),))
+    img.alpha_composite(sparks.filter(ImageFilter.GaussianBlur(0.5 * u)))
     img.alpha_composite(sparks)
 
-    mark = emblem(int(width * 0.52))
-    img.alpha_composite(mark, ((width - mark.width) // 2, int(height * 0.3 - mark.height / 2)))
+    mark = emblem(int(width * 0.56))
+    img.alpha_composite(mark, ((width - mark.width) // 2, int(height * 0.27 - mark.height / 2)))
 
-    d = ImageDraw.Draw(img)
-    def centred(text, y, size, colour, spacing=0):
-        font = ImageFont.truetype(FONT, size)
-        widths = [d.textlength(c, font=font) for c in text]
-        x = (width - sum(widths) - spacing * (len(text) - 1)) / 2
-        for c, w in zip(text, widths):
-            d.text((x, y), c, font=font, fill=colour)
-            x += w + spacing
-    centred("QUEST TO", int(height * 0.525), int(width * 0.085), PARCHMENT, spacing=width * 0.02)
-    centred("SPEECH", int(height * 0.585), int(width * 0.145), GOLD, spacing=width * 0.012)
-    y = int(height * 0.7)
-    d.line([(width * 0.22, y), (width * 0.78, y)], fill=GOLD_DEEP, width=2)
-    centred("VOICEPACK", y + int(height * 0.02), int(width * 0.06), PARCHMENT, spacing=width * 0.02)
+    # The name: a soft dark halo behind it so no glow or ember lowers its contrast.
+    text = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    td = ImageDraw.Draw(text)
+    def centred(s, y, size, colour, spacing=0.0):
+        font = nunito(int(size * u))
+        widths = [td.textlength(c, font=font) for c in s]
+        x = (width - sum(widths) - spacing * u * (len(s) - 1)) / 2
+        for c, w in zip(s, widths):
+            td.text((x, y * u), c, font=font, fill=colour)
+            x += w + spacing * u
+    centred("QUEST TO", 160, 20, PARCHMENT, spacing=1.5)
+    centred("SPEECH", 180, 36, GOLD, spacing=0.5)
+    td.rounded_rectangle([42 * u, 228 * u, 122 * u, 230 * u], radius=u, fill=GOLD_DEEP)
+    centred("VOICES", 236, 15, PARCHMENT, spacing=3)
+    halo = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    halo.putalpha(text.getchannel("A").filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(4 * u)))
+    img.alpha_composite(Image.composite(Image.new("RGBA", img.size, NIGHT + (255,)), halo, halo.getchannel("A")))
+    img.alpha_composite(text)
     # A thin gold frame, as the site's panels have.
-    d.rectangle([6, 6, width - 7, height - 7], outline=GOLD_DEEP + (160,), width=2)
-    img.convert("RGB").save(HERE / "wizard.png")
+    f = max(1, round(u))
+    d = ImageDraw.Draw(img)
+    d.rectangle([3 * u, 3 * u, width - 1 - 3 * u, height - 1 - 3 * u], outline=GOLD_DEEP, width=f)
+    name = "wizard.png" if (width, height) == WIZARD_SIZES[0] else f"wizard-{width}.png"
+    img.convert("RGB").save(HERE / name)
+    return name
 
 
 def small(size=138):
@@ -101,7 +117,8 @@ def icon():
 
 
 if __name__ == "__main__":
-    wizard()
+    for w, h in WIZARD_SIZES:
+        wizard(w, h)
     small()
     icon()
-    print("wrote", ", ".join([p.name for p in sorted(HERE.glob("*.png"))] + ["icon.ico"]), "with", FONT)
+    print("wrote", ", ".join([p.name for p in sorted(HERE.glob("*.png"))] + ["icon.ico"]))
