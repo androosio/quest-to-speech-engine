@@ -9,3 +9,5 @@ build-linux/
 stage_troll.sh
 out/
 pkg/
+/installer/build/
+/out-setup/
