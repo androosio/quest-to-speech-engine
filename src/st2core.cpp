@@ -235,17 +235,13 @@ std::vector<int64_t> Tokenize(const std::string& phonemes) {
 }
 
 static const int kMinSentenceLetters = 8;  // ASCII letters and digits
-// 2026-11-30: owner listen pages: the calm style fails on lines said alone up to ~4-6 words (an artifact at the end, even
-// Farewell.), the short style is right up to 6 words and drops sounds at 8 ("to say to you"). So: up to kShortStyleWords words.
-static constexpr int kShortStyleWords = 6;
+// 2026-11-30: the speaker's short style is used ONLY for a line made of nothing but bare interjections the model says well
+// alone (SpokenBare: "Hmm?", "Huh?", "Ugh."). It was used for every lone line up to 6 words, but the owner's blind tests on the
+// top-up models (topup_ab / topup_abc pages) found it duller with artifacts at the end on real words and phrases: the calm
+// style is as good on single words and much better on 2-3 word lines. PLAN.md 2026-11-30 (option 1).
+static bool SpokenBare(const std::string& s);
 bool LoneShort(const std::string& s) {
-  int words = 0; bool in = false;
-  for (unsigned char ch : s) {
-    bool w = std::isalnum(ch) || ch == '\'' || ch >= 0x80;
-    if (w && !in) words++;
-    in = w;
-  }
-  return words > 0 && words <= kShortStyleWords;
+  return std::any_of(s.begin(), s.end(), [](unsigned char ch) { return std::isalpha(ch); }) && SpokenBare(s);
 }
 
 std::vector<std::string> SplitSentences(const std::string& text) {

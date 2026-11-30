@@ -24,8 +24,9 @@ bool InitEspeak(const std::string& dataDir, std::string* err);
 // phonemizer-equivalent, tokenized. interj (2026-11-29): interjections espeak spells out (Hm, Mm, Hmph, Grr, Shh, Pfft...)
 // get fixed IPA, as styletts2/interj.py; only for models trained with that table (short-line top-up, <model>.interj).
 std::string Phonemize(const std::string& utf8Text, const std::string& voice = "en-us", bool interj = false);
-// 2026-11-30: a sentence said alone that is too short for the normal (calm) style: up to 6 words ("Hmm?", "Farewell.",
-// "Keep your feet on the ground."). On an Interj model it gets the speaker's short style (<N>_short.bin) when there is one.
+// 2026-11-30: a line made only of bare interjections the model says well alone ("Hmm?", "Huh?", "Ugh."; SpokenBare in
+// st2core.cpp). On an Interj model it gets the speaker's short style (<N>_short.bin) when there is one; every other line,
+// however short, uses the calm style (owner blind tests 2026-11-30: the short style is duller on real words).
 bool LoneShort(const std::string& sentence);
 std::vector<int64_t> Tokenize(const std::string& phonemes);       // TextCleaner ids with leading 0
 std::vector<std::string> SplitSentences(const std::string& text);  // streaming units (long ones split at commas)
