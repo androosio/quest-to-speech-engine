@@ -11,3 +11,4 @@ out/
 pkg/
 /installer/build/
 /out-setup/
+/out-wine/

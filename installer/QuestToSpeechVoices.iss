@@ -1014,11 +1014,10 @@ begin
                        'Warcraft will not load. The voices were not registered.', mbError, MB_OK, IDOK);
     Exit;
   end;
-  if not TrustEngineCertificate then begin
-    SuppressibleMsgBox('Could not trust the voice engine''s certificate (engine.cer), so World of Warcraft would ' +
-                       'not load it. The voices were not registered: run this setup again.', mbError, MB_OK, IDOK);
-    Exit;
-  end;
+  { Registered all the same: under Wine, whose crypt32 may not keep it, wine\setup.c trusts it after this setup. }
+  if not TrustEngineCertificate then
+    SuppressibleMsgBox('Could not trust the voice engine''s certificate (engine.cer), so World of Warcraft may ' +
+                       'not load it: run this setup again.', mbError, MB_OK, IDOK);
   RegWriteStringValue(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}', '', 'StyleTTS2 SAPI engine');
   RegWriteStringValue(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}\InprocServer32', '', AppPath + '\st2sapi.dll');
   RegWriteStringValue(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}\InprocServer32', 'ThreadingModel', 'Both');
