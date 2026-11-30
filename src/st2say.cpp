@@ -99,8 +99,10 @@ int main(int argc, char** argv) {
   if (!eng) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   printf("device: %s\n", note.c_str());
   double load = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::vector<float> style, all, pcm;
+  std::vector<float> style, shortSt, all, pcm;
   if (!st2::LoadStyle(argv[3], &style, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  // ST2_SHORT=<N>_short.bin (2026-11-30): as the SAPI engine, a lone short sentence on an Interj model gets this style.
+  if (getenv("ST2_SHORT") && !st2::LoadStyle(getenv("ST2_SHORT"), &shortSt, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   double syn = 0, first = -1;
   std::vector<std::string> sents = st2::SplitSentences(argv[5]);
   for (size_t si = 0; si < sents.size(); si++) {
@@ -108,9 +110,10 @@ int main(int argc, char** argv) {
     auto a = std::chrono::steady_clock::now();
     double firstChunk = -1; pcm.clear();
     double hold = 0;
-    bool ok = eng->Synthesize(s, style, getenv("ST2_SPEED") ? (float)atof(getenv("ST2_SPEED")) : 1.0f, [&](const float* x, size_t n, double h) {
+    const bool useShort = !shortSt.empty() && eng->Interj() && st2::LoneShort(s);
+    bool ok = eng->Synthesize(s, useShort ? shortSt : style, getenv("ST2_SPEED") ? (float)atof(getenv("ST2_SPEED")) : 1.0f, [&](const float* x, size_t n, double h) {
       if (firstChunk < 0) { firstChunk = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); hold = h; }
-      pcm.insert(pcm.end(), x, x + n); return true; }, &err, argc > 7 ? argv[7] : "en-us", getenv("ST2_TRIM") != nullptr && first < 0);
+      pcm.insert(pcm.end(), x, x + n); return true; }, &err, argc > 7 ? argv[7] : "en-us", getenv("ST2_TRIM") != nullptr && first < 0, useShort);
     if (!ok) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     double dt = firstChunk + hold;  // time to first audio incl. the anti-gap hold (= whole sentence when not streaming)
     if (first < 0) first = dt;

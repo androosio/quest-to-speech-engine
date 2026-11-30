@@ -24,6 +24,9 @@ bool InitEspeak(const std::string& dataDir, std::string* err);
 // phonemizer-equivalent, tokenized. interj (2026-11-29): interjections espeak spells out (Hm, Mm, Hmph, Grr, Shh, Pfft...)
 // get fixed IPA, as styletts2/interj.py; only for models trained with that table (short-line top-up, <model>.interj).
 std::string Phonemize(const std::string& utf8Text, const std::string& voice = "en-us", bool interj = false);
+// 2026-11-30: a sentence said alone that is too short for the normal (calm) style: up to 6 words ("Hmm?", "Farewell.",
+// "Keep your feet on the ground."). On an Interj model it gets the speaker's short style (<N>_short.bin) when there is one.
+bool LoneShort(const std::string& sentence);
 std::vector<int64_t> Tokenize(const std::string& phonemes);       // TextCleaner ids with leading 0
 std::vector<std::string> SplitSentences(const std::string& text);  // streaming units (long ones split at commas)
 
@@ -46,11 +49,14 @@ class Engine {
   // One sentence -> 24 kHz float PCM, chunk by chunk through onChunk. speed > 1 is faster. Thread-safe (one run at a time).
   // trimLead: drop the model's leading silence (~0.2 s before every sentence; Piper has ~0.02 s), keeping 25 ms before
   // the first sound: for the first sentence of a line, where it is pure waiting.
+  // shortStyle (2026-11-30): `style` is the speaker's SHORT style (<N>_short.bin, mean style of its short training clips;
+  // the caller passes it for a LoneShort sentence on an Interj model). Only then is a lone bare interjection spoken, and
+  // only one the model was trained on that sounds right (see SpokenBare in st2core.cpp); without it every lone bare one is silent.
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
-                  std::string* err, const std::string& voice = "en-us", bool trimLead = false);
+                  std::string* err, const std::string& voice = "en-us", bool trimLead = false, bool shortStyle = false);
   // Whole sentence into *pcm (warm-up, tests).
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
-                  std::vector<float>* pcm, std::string* err, const std::string& voice = "en-us");
+                  std::vector<float>* pcm, std::string* err, const std::string& voice = "en-us", bool shortStyle = false);
   bool Streaming() const { return streaming_; }
   // 2026-11-29: the model was trained on short lines with the interjection table (<model>.interj beside <model>.onnx, or env
   // ST2_INTERJ=1): its phonemes use the table and a lone short sentence is synthesised as is (no SynthesizeShort stopgap).

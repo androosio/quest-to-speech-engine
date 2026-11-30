@@ -235,6 +235,18 @@ std::vector<int64_t> Tokenize(const std::string& phonemes) {
 }
 
 static const int kMinSentenceLetters = 8;  // ASCII letters and digits
+// 2026-11-30: owner listen pages: the calm style fails on lines said alone up to ~4-6 words (an artifact at the end, even
+// Farewell.), the short style is right up to 6 words and drops sounds at 8 ("to say to you"). So: up to kShortStyleWords words.
+static constexpr int kShortStyleWords = 6;
+bool LoneShort(const std::string& s) {
+  int words = 0; bool in = false;
+  for (unsigned char ch : s) {
+    bool w = std::isalnum(ch) || ch == '\'' || ch >= 0x80;
+    if (w && !in) words++;
+    in = w;
+  }
+  return words > 0 && words <= kShortStyleWords;
+}
 
 std::vector<std::string> SplitSentences(const std::string& text) {
   std::vector<char32_t> t = Decode(text), cur;
@@ -448,7 +460,8 @@ static size_t SpeechStart(const float* p, size_t n) {
 // 50-sample end trim. Needs the graph's "dur" output (per-token durations in frames of 600 samples, export_onnx.py).
 // Returns false (keep the old trim) when the last token is not one of .!?,;:… (the Python test is on the phoneme
 // string's last character; Tokenize keeps all of these, so testing the last token id is the same).
-struct EndCut { int64_t keep = 0, total = 0; };  // keep the first `keep` of `total` duration frames
+static constexpr int64_t kFinalPauseKeep = 2;  // duration frames of 600 samples = 50 ms
+struct EndCut { int64_t keep = 0, total = 0, pause = 0; };  // keep the first `keep` of `total` duration frames
 static bool FindEndCut(const std::vector<int64_t>& ids, const int64_t* dur, size_t T, EndCut* c) {
   static const std::vector<int64_t> punct = [] {
     std::vector<int64_t> v;
@@ -459,7 +472,12 @@ static bool FindEndCut(const std::vector<int64_t>& ids, const int64_t* dur, size
   int64_t sum = 0;
   for (size_t i = 0; i + 1 < T; i++) sum += dur[i];
   int64_t k = std::min<int64_t>(2, std::max<int64_t>(0, dur[T - 2] - 1));
-  c->keep = sum - k; c->total = sum + dur[T - 1];
+  // 2026-11-30: the pause before the final punctuation is 13-20 frames (0.33-0.5 s) and the models breathe in it (owner: "a short
+  // breath sound at the end"); keep only kFinalPauseKeep frames (50 ms) of it, owner's pick on the pause page ("sounds the best
+  // across the board"). Only when that token IS the pause (a space), so a word is never clipped.
+  static const int64_t space = Symbols().at(U' ');
+  if (ids[T - 2] == space) k = std::max<int64_t>(k, dur[T - 2] - kFinalPauseKeep);
+  c->keep = sum - k; c->total = sum + dur[T - 1]; c->pause = dur[T - 2];
   return c->keep > 0 && c->total > 0;
 }
 
@@ -486,11 +504,16 @@ bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>&
   const float* w = out[0].GetTensorData<float>();
   size_t n = out[0].GetTensorTypeAndShapeInfo().GetElementCount();
   EndCut ec;  // 2026-11-28: drop the final punctuation token's frames (the end-of-sentence pop), see FindEndCut
+  // ST2_NO_ENDCUT=1 (tests, 2026-11-30): no end cut; prints where it would have cut ("endcut_keep <samples after the lead trim>").
+  const bool noCut = getenv("ST2_NO_ENDCUT") != nullptr;
+  size_t nCut = 0;
   if (hasDur_ && FindEndCut(ids, out[1].GetTensorData<int64_t>(), out[1].GetTensorTypeAndShapeInfo().GetElementCount(), &ec))
-    n = std::min(n, (size_t)ec.keep * (n / (size_t)ec.total));  // samples per duration frame = len // sum(dur), as Python
+    nCut = std::min(n, (size_t)ec.keep * (n / (size_t)ec.total));  // samples per duration frame = len // sum(dur), as Python
+  if (nCut && !noCut) n = nCut;
   else if (n > kEndTrim) n -= kEndTrim;
   size_t s0 = trimLead ? SpeechStart(w, n) : 0;
   if (s0 == std::string::npos) s0 = 0;
+  if (noCut && nCut > s0) fprintf(stderr, "endcut_keep %zu pause %lld spf %zu\n", nCut - s0, (long long)ec.pause, n / (size_t)ec.total);
   std::vector<float> y(w + s0, w + n);
   FadeIn(y.data(), y.size()); FadeOut(y.data(), y.size());
   onChunk(y.data(), y.size(), 0.0);
@@ -618,9 +641,10 @@ static double SoundingSeconds(const std::vector<float>& w, size_t* first = nullp
 
 // 2026-11-29: a sentence made only of bare interjections ("Hmm?", "Eh?", "Hmph!", "Uh..."): no model says these well yet
 // (short-line top-up pilot: still nonsense on lone words, PLAN.md 2026-11-29), so a line that is only that is not spoken.
-// Inside a longer sentence (SplitSentences joins them) they are spoken as usual. Real one-word replies (Yes. Aye! Indeed.) are.
+// Inside a longer sentence (SplitSentences joins them) they are spoken as usual. Real one-word replies (Yes. Aye! Indeed.) are;
+// not a lone Hey! (2026-11-30: weird on every pilot take, same eɪ vowel as Eh?).
 static bool BareInterjectionsOnly(const std::string& s) {
-  static const std::regex word("h+m+|m+h*m+|hmph|hr+m+|gr+|sh+|pf+t*|eh+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|ahem|phew|psst|meh",
+  static const std::regex word("h+m+|m+h*m+|hmph|hr+m+|gr+|sh+|pf+t*|eh+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|ahem|phew|psst|meh|hey",
                                std::regex::icase | std::regex::ECMAScript);
   int words = 0; std::string w;
   auto done = [&]() { if (w.empty()) return true; words++; bool ok = std::regex_match(w, word); w.clear(); return ok; };
@@ -630,6 +654,21 @@ static bool BareInterjectionsOnly(const std::string& s) {
     else if (!done()) return false;
   }
   return done() && words > 0;
+}
+
+// 2026-11-30: bare interjections that ARE spoken alone with the speaker's short style on an Interj model: the ones in the
+// short-line training set (voicepack-v2/text/short_lines.txt) that sound right. Not Eh? and Shh! (owner: bad on every
+// checkpoint, short_style2 page 2026-11-30), nor Mhm (bad 5/5, engine_short page), nor the untrained Pfft, Psst, Ahem, Meh, Hrm. PLAN.md 2026-11-30.
+static bool SpokenBare(const std::string& s) {
+  static const std::regex word("h+m+|mm+|hmph|gr+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|phew",
+                               std::regex::icase | std::regex::ECMAScript);
+  std::string w;
+  for (unsigned char ch : s) {
+    if (std::isalpha(ch)) { w += (char)ch; continue; }
+    if (!w.empty() && !std::regex_match(w, word)) return false;
+    w.clear();
+  }
+  return w.empty() || std::regex_match(w, word);
 }
 
 bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
@@ -662,14 +701,18 @@ bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<floa
 }
 
 bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
-                        std::string* err, const std::string& voice, bool trimLead) {
+                        std::string* err, const std::string& voice, bool trimLead, bool shortStyle) {
   // Nothing speakable (e.g. the addon's "." preload ping that makes SAPI load a voice's model early): no audio at all,
   // so the ping doesn't hold up WoW's speech queue (it used to render ~0.9 s of near-silence).
   if (std::none_of(sentence.begin(), sentence.end(), [](char ch) { return std::isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80; }))
     return true;
   int letters = 0;
   for (unsigned char c : sentence) letters += std::isalnum(c) ? 1 : 0;
-  if (letters < kMinSentenceLetters && BareInterjectionsOnly(sentence)) return true;  // not spoken (see BareInterjectionsOnly)
+  // A lone line of bare interjections is not spoken (BareInterjectionsOnly), except with the short style on an Interj model
+  // for the ones SpokenBare lists. ST2_SPEAK_BARE=1 (tests): speak them all.
+  if (letters < kMinSentenceLetters && BareInterjectionsOnly(sentence) && !getenv("ST2_SPEAK_BARE") &&
+      !(interj_ && shortStyle && SpokenBare(sentence)))
+    return true;
   if (letters < kMinSentenceLetters && !interj_) return SynthesizeShort(sentence, style, speed, onChunk, err, voice);
   std::vector<int64_t> ids = Tokenize(Phonemize(sentence, voice, interj_));
   if (getenv("ST2_DEBUG_PHON")) fprintf(stderr, "phon[%s]: %s\n", interj_ ? "interj" : "espeak", Phonemize(sentence, voice, interj_).c_str());
@@ -693,10 +736,10 @@ std::string Engine::EndProfiling() {
 }
 
 bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
-                        std::vector<float>* pcm, std::string* err, const std::string& voice) {
+                        std::vector<float>* pcm, std::string* err, const std::string& voice, bool shortStyle) {
   pcm->clear();
   return Synthesize(sentence, style, speed, [pcm](const float* p, size_t n, double) { pcm->insert(pcm->end(), p, p + n); return true; },
-                    err, voice);
+                    err, voice, false, shortStyle);
 }
 
 // ---- Model cache (2026-11-28: idle models are unloaded) ----

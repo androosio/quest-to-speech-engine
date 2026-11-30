@@ -5,7 +5,8 @@
 // Voice token values (HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\<token>), written by install.ps1:
 //   CLSID      this engine's CLSID
 //   ModelPath  full path of the .onnx model
-//   StyleDir   folder with <speaker>_calm.bin (and optional <speaker>_shout.bin), float32[256] each, and optional
+//   StyleDir   folder with <speaker>_calm.bin (and optional <speaker>_shout.bin; optional <speaker>_short.bin = the style for a
+//              lone short sentence on a short-line-trained model, 2026-11-30), float32[256] each, and optional
 //              gains.txt: "<speaker> <dB>" per line, each speaker's gain to a common loudness (measured offline; a
 //              speaker not listed gets 0 dB). Output goes through a soft limiter, so a gain never clips.
 //   DataDir    folder holding libespeak-ng.dll and espeak-ng-data\ (the engine DLL's folder by default)
@@ -165,7 +166,7 @@ struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volum
 // job only when no live request is synthesising (and not within 100 ms of a prefetch request, so the line's first
 // piece, sent just after it, gets the CPU first).
 struct PrefetchCache {
-  struct Job { std::shared_ptr<st2::Engine> eng; std::string key, text, voice; std::vector<float> style; float speed; };
+  struct Job { std::shared_ptr<st2::Engine> eng; std::string key, text, voice; std::vector<float> style; float speed; bool shortStyle; };
   std::mutex m; std::condition_variable cv;
   std::deque<Job> queue;
   std::map<std::string, std::vector<float>> done;
@@ -191,7 +192,7 @@ static void PrefetchWorker() {
       g_pre.running.insert(job.key);
     }
     std::vector<float> pcm; std::string err;
-    job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice);
+    job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice, job.shortStyle);
     std::lock_guard<std::mutex> lk(g_pre.m);
     g_pre.running.erase(job.key);
     g_pre.done[job.key] = std::move(pcm); g_pre.order.push_back(job.key);
@@ -309,13 +310,16 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       for (auto& s : st2::SplitSentences(text)) { Piece p; p.text = s; p.speed = speed; p.volume = volume; pieces.push_back(p); }
     }
     for (auto& p : pieces) p.speaker = speaker;
-    std::vector<float> calm, shout; std::string err;
-    if (!LoadSpeakerStyles(speaker, &calm, &shout, &err)) { Log("Speak: " + err); return E_FAIL; }
+    std::vector<float> calm, shout, shortSt; std::string err;
+    if (!LoadSpeakerStyles(speaker, &calm, &shout, &shortSt, &err)) { Log("Speak: " + err); return E_FAIL; }
     // The speaker's loudness gain (gains.txt) rides on each piece's volume: cached audio is stored without it.
     const float gain = GainFor(speaker);
     for (auto& p : pieces) p.volume *= gain;
 
+    // 2026-11-30: a lone short sentence on a short-line-trained model gets the speaker's short style (<N>_short.bin).
+    auto useShort = [&](const Piece& p) { return !shortSt.empty() && engine->Interj() && st2::LoneShort(p.text); };
     auto styleFor = [&](const Piece& p) {
+      if (useShort(p)) return shortSt;
       std::vector<float> st = calm;
       if (shoutBlend_ > 0 && !shout.empty() && !p.text.empty() && p.text.back() == '!')
         for (int i = 0; i < st2::kStyleDim; i++) st[i] = (1 - shoutBlend_) * calm[i] + shoutBlend_ * shout[i];
@@ -333,7 +337,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         bool queued = false;
         for (const auto& j : g_pre.queue) if (j.key == k) { queued = true; break; }
         if (queued) continue;
-        g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed}); n++;
+        g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed, useShort(p)}); n++;
       }
       g_pre.notBefore = NowSec2() + 0.1;
       g_pre.cv.notify_all();
@@ -343,13 +347,13 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     {
       std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live++;  // the prefetch worker waits while a line is synthesising
     }
-    std::vector<std::string> keys; std::vector<std::vector<float>> styles;
-    for (const auto& p : pieces) { keys.push_back(keyFor(p)); styles.push_back(styleFor(p)); }
+    std::vector<std::string> keys; std::vector<std::vector<float>> styles; std::vector<char> shorts;
+    for (const auto& p : pieces) { keys.push_back(keyFor(p)); styles.push_back(styleFor(p)); shorts.push_back(useShort(p)); }
 
     size_t chars = 0; for (auto& p : pieces) chars += p.text.size();
     auto pl = std::make_shared<Pipeline>();
     std::string voice = voice_;
-    std::thread([pl, pieces, engine, voice, keys, styles, trimCode]() {
+    std::thread([pl, pieces, engine, voice, keys, styles, shorts, trimCode]() {
       bool first = true;
       for (size_t pi = 0; pi < pieces.size(); pi++) {
         const auto& p = pieces[pi];
@@ -382,7 +386,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
           push(std::move(c), hold > 0 && first ? NowSec() + hold : 0);
           first = false;
           return !pl->abort.load();
-        }, &e, voice, trim);
+        }, &e, voice, trim, shorts[pi] != 0);
         if (!ok) { Log("Synthesize: " + e); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; break; }
       }
       { std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live--; g_pre.cv.notify_all(); }
@@ -459,7 +463,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     Log(Fmt("gains: %zu speakers in %s\\gains.txt", gains_.size(), styleDir_.c_str()));
   }
   float GainFor(int speaker) const { auto it = gains_.find(speaker); return it == gains_.end() ? 1.f : it->second; }
-  bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::string* err) {
+  bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::vector<float>* shortSt, std::string* err) {
     std::string base = styleDir_ + "\\" + std::to_string(speaker);
     if (!st2::LoadStyle(base + "_calm.bin", calm, err)) {
       if (speaker == 0 || !st2::LoadStyle(styleDir_ + "\\0_calm.bin", calm, err)) return false;  // unknown speaker: 0
@@ -467,6 +471,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     }
     std::string e2;
     if (!st2::LoadStyle(base + "_shout.bin", shout, &e2)) shout->clear();
+    if (!st2::LoadStyle(base + "_short.bin", shortSt, &e2)) shortSt->clear();  // 2026-11-30, optional
     return true;
   }
   std::atomic<ULONG> refs_{1};
