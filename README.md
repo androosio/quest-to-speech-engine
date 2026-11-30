@@ -74,8 +74,9 @@ an admin PowerShell. Or run the setup.
 `QuestToSpeechVoices-Setup.exe` installs to `C:\Program Files\StyleTTS2 Voices` (install.ps1's folder): the release
 package, each voice's small files (style `.bin` files, `model.txt`, `espeak.txt`), and the accent-group models, which it
 downloads from Hugging Face (each checked by SHA-256, from the commit the setup was built at; every URL is listed on the
-Ready page) or takes from a `voices\` folder beside it. Then it runs `install.ps1 -Register` (trust `engine.cer`, register
-the engine and one voice per `styles\<voice>`; command line `/MAXMODELS=n /IDLEMINUTES=n`, default auto and 15).
+Ready page) or takes from a `voices\` folder beside it. Then it does what `install.ps1 -Register` does, in its own code, with no
+PowerShell (so it also runs under Wine): trust `engine.cer` (crypt32), register the engine and one voice per
+`styles\<voice>`; command line `/MAXMODELS=n /IDLEMINUTES=n`, default auto and 15.
 
 Voices installed already (by a setup or install.ps1): it lists each group as new, changed or unchanged and offers
 **Update** (download only the models that differ; optionally remove installed voices it does not have) or **Full

@@ -23,7 +23,7 @@
     the models Hugging Face does not have as listed are copied into <Out>\voices\, where the setup takes them from (it
     looks there for any model it needs); keep that folder beside the setup.
 
-    -Unsigned: an engine without engine.cer or signatures (a dev build), to test the build only: install.ps1 -Register
+    -Unsigned: an engine without engine.cer or signatures (a dev build), to test the build only: the setup
     refuses such an install. -NoCompile: everything but ISCC (writes installer\build\).
 
 .EXAMPLE
@@ -70,13 +70,13 @@ foreach ($f in 'st2sapi.dll', 'libespeak-ng.dll', 'st2_onnxruntime.dll', 'espeak
     }
 }
 if ($Unsigned) {
-    Write-Warning 'unsigned (-Unsigned): a setup to test the build only; install.ps1 -Register refuses to register its install'
+    Write-Warning 'unsigned (-Unsigned): a setup to test the build only; it refuses to register its install'
 } else {
     $cer = Join-Path $Engine 'engine.cer'
     if (-not (Test-Path $cer)) { throw "no engine.cer in ${Engine}: not a signed release (tools\Sign-Release.ps1)" }
     $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cer
     # This PC need not trust the certificate (UnknownError: its root is not trusted here); the setup has the PCs it
-    # installs on trust it (install.ps1 -Register).
+    # installs on trust it (the setup, as install.ps1 -Register).
     foreach ($dll in 'st2sapi.dll', 'libespeak-ng.dll') {
         $sig = Get-AuthenticodeSignature (Join-Path $Engine $dll)
         if ($sig.Status -notin 'Valid', 'UnknownError' -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {

@@ -12,7 +12,9 @@ registers the COM engine and one SAPI voice per styles\<model> folder (styles\<m
 QuestToSpeech_st2_<model>). The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
 code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
 
-The setup (installer/QuestToSpeechVoices.iss) installs the files itself, then runs this script to do the rest:
+The setup (installer/QuestToSpeechVoices.iss) no longer runs this script: it does what -Register does in its own code,
+so it needs no PowerShell and also installs under Wine. Keep the two in step (the token values, the certificate stores).
+-Register and -Unregister still work by hand:
   install.ps1 -Register    # no copying: trust engine.cer (required), check the signatures, register the engine and
                            # one voice per styles\<model> folder already in -App (all voices removed first, so the
                            # tokens always match the folders)
@@ -75,7 +77,9 @@ if (Test-Path $ClsKey) { Remove-Item $ClsKey -Recurse -Force }
 $CertSubject = 'CN=StyleTTS2 Voices test engine (local, this PC only)'
 function Remove-OurCertificates {
     foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher', 'Cert:\CurrentUser\My') {
-        Get-ChildItem $store | Where-Object { $_.Subject -eq $CertSubject } | ForEach-Object {
+        # Windows stores the subject quoted (it has a comma): CN="StyleTTS2 ...", so -eq never matched and each dev install
+        # left its certificate behind. Match the name inside it instead.
+        Get-ChildItem $store | Where-Object { $_.Subject -like "*$($CertSubject.Substring(3))*" } | ForEach-Object {
             Remove-Item $_.PSPath -DeleteKey -ErrorAction SilentlyContinue
             if (Test-Path $_.PSPath) { Remove-Item $_.PSPath }
         }

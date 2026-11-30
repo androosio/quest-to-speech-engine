@@ -4,8 +4,9 @@
 ; install.ps1, licences) and the voices' small files (style files, model.txt, espeak.txt: installer\build\voices) to
 ; C:\Program Files\StyleTTS2 Voices, where install.ps1 installs too; downloads the accent-group models (~160-190 MB
 ; each) from Hugging Face (Source, at the commit Revision, each checked by its SHA-256), or takes them from a voices\
-; folder beside the setup; then runs install.ps1 -Register, which trusts engine.cer and registers the engine and one
-; Windows voice per styles\<voice> folder (all of them anew, so the tokens always match the folders).
+; folder beside the setup; then trusts engine.cer and registers the engine and one Windows voice per styles\<voice>
+; folder (all of them anew, so the tokens always match the folders), as install.ps1 does, but in this script: no
+; PowerShell, so the same setup also installs under Wine and Proton, which have none.
 ;
 ; Voices installed already (by a setup or by install.ps1): it offers to update only what changed or to reinstall all.
 ; voices-installed.txt in the install folder (written as files are installed: <sha256> <size> <file>) spares hashing
@@ -60,7 +61,7 @@ FinishedHeadingLabel=Your quest givers have a voice
 FinishedLabel=Start World of Warcraft with the Quest To Speech addon.%n%nWoW looks for voices when it starts: restart it if it was running.
 
 [Files]
-; The release package as the zip has it, but install.ps1 from this commit (the one that knows -Register).
+; The release package as the zip has it, but install.ps1 from this commit (kept for a manual reinstall or -Test).
 Source: "{#Engine}\*"; DestDir: "{app}"; Excludes: "install.ps1,*.obj,*.exp,*.lib,*.pdb,*.wav,st2say.exe,\models,\styles"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RepoRoot}\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; (The voices' small files: in voices.iss.)
@@ -70,11 +71,8 @@ Type: filesandordirs; Name: "{app}\models"
 Type: filesandordirs; Name: "{app}\styles"
 Type: filesandordirs; Name: "{app}\downloads"
 Type: files; Name: "{app}\voices-installed.txt"
+; (register.log: written by older setups.)
 Type: files; Name: "{app}\register.log"
-
-[UninstallRun]
-; The voices, the engine's COM class and the certificate it trusted (engine.cer), before the files go.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install.ps1"" -Unregister -App ""{app}"""; RunOnceId: "Unregister"; Flags: runhidden
 
 
 [Code]
@@ -519,16 +517,6 @@ end;
 
 function CreateFileW(Name: String; Access, Share, Security, Disposition, Flags, Template: Cardinal): Integer;
   external 'CreateFileW@kernel32.dll stdcall';
-function SetEnvironmentVariableW(Name: String; Value: Cardinal): Boolean;
-  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
-
-{ For the Windows PowerShell this setup runs: no PSModulePath, so it uses its own modules. One inherited from
-  PowerShell 7 (a setup started from a pwsh terminal) lists PowerShell 7's first, and Windows PowerShell then fails to
-  load Import-Certificate and Get-AuthenticodeSignature. }
-procedure ClearPSModulePath;
-begin
-  SetEnvironmentVariableW('PSModulePath', 0);
-end;
 function CloseHandle(Handle: Integer): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
@@ -806,31 +794,249 @@ begin
   DelTree(AppPath + '\downloads', True, True, True);
 end;
 
-{ install.ps1 -Register: trusts engine.cer, checks the DLLs' signatures, registers the engine's COM class and one
-  Windows voice per styles\<voice> folder (all removed first, so after an update they match the folders exactly).
-  /MAXMODELS=n and /IDLEMINUTES=n on the setup's command line are passed on (default: install.ps1's auto and 15). }
+{ Certificates, with Windows' crypt32 (Wine has it too; certutil is a stub there). Handles are pointers: this setup
+  is a 32-bit program, so a Cardinal holds one. }
+const
+  CERT_ENCODING = $10001;               { X509_ASN_ENCODING or PKCS_7_ASN_ENCODING }
+  CERT_STORE_PROV_SYSTEM_W = 10;
+  CERT_SYSTEM_STORE_CURRENT_USER = $10000;
+  CERT_SYSTEM_STORE_LOCAL_MACHINE = $20000;
+  CERT_STORE_ADD_REPLACE_EXISTING = 3;
+  CERT_FIND_EXISTING = $D0000;
+  CERT_FIND_SUBJECT_STR_W = $80007;
+  { install.ps1's own certificate, made for a dev install (its $CertSubject, without "CN="). }
+  DEV_CERT_SUBJECT = 'StyleTTS2 Voices test engine (local, this PC only)';
+
+function CertOpenStore(Provider, Encoding, CryptProv, Flags: Cardinal; StoreName: String): Cardinal;
+  external 'CertOpenStore@crypt32.dll stdcall';
+function CertCloseStore(Store, Flags: Cardinal): Boolean;
+  external 'CertCloseStore@crypt32.dll stdcall';
+function CertCreateCertificateContext(Encoding: Cardinal; Data: AnsiString; Size: Cardinal): Cardinal;
+  external 'CertCreateCertificateContext@crypt32.dll stdcall';
+function CertFreeCertificateContext(Cert: Cardinal): Boolean;
+  external 'CertFreeCertificateContext@crypt32.dll stdcall';
+function CertAddCertificateContextToStore(Store, Cert, Disposition, StoreCert: Cardinal): Boolean;
+  external 'CertAddCertificateContextToStore@crypt32.dll stdcall';
+function CertFindExisting(Store, Encoding, FindFlags, FindType, Cert, Previous: Cardinal): Cardinal;
+  external 'CertFindCertificateInStore@crypt32.dll stdcall';
+function CertFindBySubject(Store, Encoding, FindFlags, FindType: Cardinal; Subject: String; Previous: Cardinal): Cardinal;
+  external 'CertFindCertificateInStore@crypt32.dll stdcall';
+function CertDeleteCertificateFromStore(Cert: Cardinal): Boolean;
+  external 'CertDeleteCertificateFromStore@crypt32.dll stdcall';
+
+function OpenCertStore(Location: Cardinal; Name: String): Cardinal;
+begin
+  Result := CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, Location, Name);
+  if Result = 0 then Log('Could not open the certificate store ' + Name + ' (' + SysErrorMessage(DLLGetLastError) + ')');
+end;
+
+{ engine.cer (DER), as a certificate context; 0 if it cannot be read. }
+function LoadCertificate(FileName: String): Cardinal;
+var
+  Data: AnsiString;
+begin
+  Result := 0;
+  if not LoadStringFromFile(FileName, Data) or (Length(Data) = 0) then Exit;
+  Result := CertCreateCertificateContext(CERT_ENCODING, Data, Length(Data));
+  if Result = 0 then Log('Not a certificate: ' + FileName + ' (' + SysErrorMessage(DLLGetLastError) + ')');
+end;
+
+{ Deletes every copy of Cert (a context) from a store. }
+procedure DeleteCertificate(Location: Cardinal; StoreName: String; Cert: Cardinal);
+var
+  Store, Found: Cardinal;
+begin
+  Store := OpenCertStore(Location, StoreName);
+  if Store = 0 then Exit;
+  repeat
+    Found := CertFindExisting(Store, CERT_ENCODING, 0, CERT_FIND_EXISTING, Cert, 0);
+    if Found <> 0 then begin
+      Log('Removing the engine certificate from ' + StoreName);
+      if not CertDeleteCertificateFromStore(Found) then Found := 0;  { (it frees Found either way) }
+    end;
+  until Found = 0;
+  CertCloseStore(Store, 0);
+end;
+
+{ Deletes install.ps1's dev certificates (by subject) from a store. }
+procedure DeleteDevCertificates(Location: Cardinal; StoreName: String);
+var
+  Store, Found: Cardinal;
+begin
+  Store := OpenCertStore(Location, StoreName);
+  if Store = 0 then Exit;
+  repeat
+    Found := CertFindBySubject(Store, CERT_ENCODING, 0, CERT_FIND_SUBJECT_STR_W, DEV_CERT_SUBJECT, 0);
+    if Found <> 0 then begin
+      Log('Removing a dev engine certificate from ' + StoreName);
+      if not CertDeleteCertificateFromStore(Found) then Found := 0;
+    end;
+  until Found = 0;
+  CertCloseStore(Store, 0);
+end;
+
+procedure DeleteAllDevCertificates;
+begin
+  DeleteDevCertificates(CERT_SYSTEM_STORE_LOCAL_MACHINE, 'Root');
+  DeleteDevCertificates(CERT_SYSTEM_STORE_LOCAL_MACHINE, 'TrustedPublisher');
+  DeleteDevCertificates(CERT_SYSTEM_STORE_CURRENT_USER, 'My');
+end;
+
+{ Adds Cert (a context) to a local machine store; False if it could not. }
+function AddCertificate(StoreName: String; Cert: Cardinal): Boolean;
+var
+  Store: Cardinal;
+begin
+  Store := OpenCertStore(CERT_SYSTEM_STORE_LOCAL_MACHINE, StoreName);
+  Result := Store <> 0;
+  if not Result then Exit;
+  Result := CertAddCertificateContextToStore(Store, Cert, CERT_STORE_ADD_REPLACE_EXISTING, 0);
+  if Result then Log('Trusted the engine certificate (' + StoreName + ')')
+  else Log('Could not add the engine certificate to ' + StoreName + ' (' + SysErrorMessage(DLLGetLastError) + ')');
+  CertCloseStore(Store, 0);
+end;
+
+{ WoW only loads signed voice engines: the PC trusts the release certificate, engine.cer (Trusted Root and Trusted
+  Publishers). The DLLs' signatures were checked against it when the setup was built (tools\Build-Installer.ps1). }
+function TrustEngineCertificate: Boolean;
+var
+  Cert: Cardinal;
+begin
+  Result := False;
+  Cert := LoadCertificate(AppPath + '\engine.cer');
+  if Cert = 0 then Exit;
+  Result := AddCertificate('Root', Cert) and AddCertificate('TrustedPublisher', Cert);
+  CertFreeCertificateContext(Cert);
+end;
+
+procedure UntrustEngineCertificate;
+var
+  Cert: Cardinal;
+begin
+  Cert := LoadCertificate(AppPath + '\engine.cer');
+  if Cert = 0 then Exit;
+  DeleteCertificate(CERT_SYSTEM_STORE_LOCAL_MACHINE, 'Root', Cert);
+  DeleteCertificate(CERT_SYSTEM_STORE_LOCAL_MACHINE, 'TrustedPublisher', Cert);
+  CertFreeCertificateContext(Cert);
+end;
+
+{ Every QuestToSpeech_st2_ voice and the engine's COM class. }
+procedure RemoveVoiceTokens;
+var
+  Names: TArrayOfString;
+  I: Integer;
+begin
+  if RegGetSubkeyNames(HKLM64, '{#Tokens}', Names) then
+    for I := 0 to GetArrayLength(Names) - 1 do
+      if CompareText(Copy(Names[I], 1, Length('{#TokenPrefix}')), '{#TokenPrefix}') = 0 then
+        RegDeleteKeyIncludingSubkeys(HKLM64, '{#Tokens}\' + Names[I]);
+  RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}');
+end;
+
+{ A voice folder's name as install.ps1 shows it: american_deep_female -> American Deep Female. }
+function PrettyName(Folder: String): String;
+var
+  I: Integer;
+  Start: Boolean;
+begin
+  Result := Lowercase(Folder);
+  StringChangeEx(Result, '_', ' ', True);
+  Start := True;
+  for I := 1 to Length(Result) do begin
+    if Start then Result[I] := Uppercase(Result[I])[1];
+    Start := Result[I] = ' ';
+  end;
+end;
+
+{ The first line of a small text file (model.txt, espeak.txt), trimmed; Default if there is none. }
+function FirstLine(FileName, Default: String): String;
+var
+  Data: AnsiString;
+  I: Integer;
+begin
+  Result := Default;
+  if not LoadStringFromFile(FileName, Data) then Exit;
+  if Copy(Data, 1, 3) = #$EF#$BB#$BF then Delete(Data, 1, 3);  { a UTF-8 BOM }
+  I := Pos(#10, Data);
+  if I > 0 then Data := Copy(Data, 1, I - 1);
+  Data := Trim(Data);
+  if Data <> '' then Result := String(Data);
+end;
+
+{ One Windows voice for a styles\<voice> folder, with the values install.ps1 writes (README: "Voice token values"). }
+procedure RegisterVoice(Voice: String; MaxModels, IdleMinutes: Integer);
+var
+  Key, Name, StyleDir, Model, ModelPath, Gender: String;
+begin
+  Key := '{#Tokens}\{#TokenPrefix}' + Voice;
+  Name := 'StyleTTS2 ' + PrettyName(Voice);
+  StyleDir := AppPath + '\styles\' + Voice;
+  { A voice's own model (models\<model>.onnx; model.txt names a shared accent-group one) wins over model.onnx. }
+  Model := FirstLine(StyleDir + '\model.txt', Voice);
+  ModelPath := AppPath + '\models\' + Model + '.onnx';
+  if not FileExists(ModelPath) and not FileExists(AppPath + '\models\' + Model + '.front.onnx') then
+    ModelPath := AppPath + '\model.onnx';
+  if Copy(Voice, Length(Voice) - 6, 7) = '_female' then Gender := 'Female' else Gender := 'Male';
+  RegWriteStringValue(HKLM64, Key, '', Name);
+  RegWriteStringValue(HKLM64, Key, '409', Name);
+  RegWriteStringValue(HKLM64, Key, 'CLSID', '{#Clsid}');
+  RegWriteStringValue(HKLM64, Key, 'ModelPath', ModelPath);
+  RegWriteStringValue(HKLM64, Key, 'EspeakVoice', FirstLine(StyleDir + '\espeak.txt', 'en-us'));
+  RegWriteStringValue(HKLM64, Key, 'StyleDir', StyleDir);
+  RegWriteStringValue(HKLM64, Key, 'DataDir', AppPath);
+  RegWriteDWordValue(HKLM64, Key, 'Threads', 0);
+  RegWriteDWordValue(HKLM64, Key, 'ShoutBlend', 50);
+  if MaxModels >= 0 then RegWriteDWordValue(HKLM64, Key, 'MaxModels', MaxModels);
+  RegWriteDWordValue(HKLM64, Key, 'IdleMinutes', IdleMinutes);
+  RegWriteStringValue(HKLM64, Key + '\Attributes', 'Name', Name);
+  RegWriteStringValue(HKLM64, Key + '\Attributes', 'Gender', Gender);
+  RegWriteStringValue(HKLM64, Key + '\Attributes', 'Age', 'Adult');
+  RegWriteStringValue(HKLM64, Key + '\Attributes', 'Language', '409');
+  RegWriteStringValue(HKLM64, Key + '\Attributes', 'Vendor', 'StyleTTS2 test');
+  Log('Registered ' + Name + ' (' + ModelPath + ')');
+end;
+
+{ What install.ps1 -Register did: trusts engine.cer, registers the engine's COM class and one Windows voice per
+  styles\<voice> folder (all removed first, so after an update they match the folders exactly).
+  /MAXMODELS=n and /IDLEMINUTES=n on the setup's command line set those values (default: the engine's auto, and 15). }
 procedure RegisterVoices;
 var
-  Params: String;
-  MaxModels, IdleMinutes, Code: Integer;
+  MaxModels, IdleMinutes, Count: Integer;
+  Found: TFindRec;
 begin
   WizardForm.StatusLabel.Caption := 'Registering the voices with Windows...';
   MaxModels := StrToIntDef(ExpandConstant('{param:MaxModels|-1}'), -1);
   IdleMinutes := StrToIntDef(ExpandConstant('{param:IdleMinutes|15}'), 15);
-  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + AppPath + '\install.ps1" -Register -App "' + AppPath +
-            '" -LogFile "' + AppPath + '\register.log" -IdleMinutes ' + IntToStr(IdleMinutes);
-  if MaxModels >= 0 then Params := Params + ' -MaxModels ' + IntToStr(MaxModels);
-  ClearPSModulePath;
-  Log('powershell.exe ' + Params);
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, AppPath, SW_HIDE,
-              ewWaitUntilTerminated, Code) then
-    SuppressibleMsgBox('Could not run PowerShell to register the voices (' + SysErrorMessage(Code) + ').',
-                       mbError, MB_OK, IDOK)
-  else if Code <> 0 then
-    SuppressibleMsgBox('Registering the voices with Windows failed (exit code ' + IntToStr(Code) + '): see ' +
-                       AppPath + '\register.log, then run this setup again.', mbError, MB_OK, IDOK)
-  else
-    Log('Voices registered (' + AppPath + '\register.log)');
+  RemoveVoiceTokens;
+  DeleteAllDevCertificates;
+  if not FileExists(AppPath + '\engine.cer') then begin
+    SuppressibleMsgBox('This setup holds no engine.cer: it was built from an unsigned engine, which World of ' +
+                       'Warcraft will not load. The voices were not registered.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  if not TrustEngineCertificate then begin
+    SuppressibleMsgBox('Could not trust the voice engine''s certificate (engine.cer), so World of Warcraft would ' +
+                       'not load it. The voices were not registered: run this setup again.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  RegWriteStringValue(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}', '', 'StyleTTS2 SAPI engine');
+  RegWriteStringValue(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}\InprocServer32', '', AppPath + '\st2sapi.dll');
+  RegWriteStringValue(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}\InprocServer32', 'ThreadingModel', 'Both');
+  Count := 0;
+  if FindFirst(AppPath + '\styles\*', Found) then
+    try
+      repeat
+        if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and (Found.Name <> '.') and (Found.Name <> '..') then begin
+          RegisterVoice(Found.Name, MaxModels, IdleMinutes);
+          Count := Count + 1;
+        end;
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+  Log(IntToStr(Count) + ' voices registered');
+  if Count = 0 then
+    SuppressibleMsgBox('The voice engine is installed, but no voices are: run this setup again.', mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -854,20 +1060,14 @@ end;
 function InitializeUninstall: Boolean;
 begin
   Result := EngineFree;
-  ClearPSModulePath;  { for [UninstallRun]'s install.ps1 -Unregister }
 end;
 
-{ After uninstalling, in case install.ps1 -Unregister could not run: no voice or COM class left pointing at the
-  engine that is gone. }
+{ Before the files go (engine.cer is needed to find the certificate): the voices, the engine's COM class and the
+  certificates it trusted. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  Names: TArrayOfString;
-  I: Integer;
 begin
-  if CurUninstallStep <> usPostUninstall then Exit;
-  if RegGetSubkeyNames(HKLM64, '{#Tokens}', Names) then
-    for I := 0 to GetArrayLength(Names) - 1 do
-      if CompareText(Copy(Names[I], 1, Length('{#TokenPrefix}')), '{#TokenPrefix}') = 0 then
-        RegDeleteKeyIncludingSubkeys(HKLM64, '{#Tokens}\' + Names[I]);
-  RegDeleteKeyIncludingSubkeys(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}');
+  if CurUninstallStep <> usUninstall then Exit;
+  RemoveVoiceTokens;
+  UntrustEngineCertificate;
+  DeleteAllDevCertificates;
 end;
