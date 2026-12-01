@@ -94,8 +94,9 @@ $files = foreach ($line in Get-Content (Join-Path $Installer 'voices-info.txt'))
     $hash, $size, $path = $Matches[1], [long]$Matches[2], $Matches[3]
     $p = $path.Split('/')
     if ($p.Count -eq 2 -and $p[1] -like '*.onnx') { $dest = "models\$($p[1])"; $model = $true }
+    elseif ($p.Count -eq 2 -and $p[1] -like '*.interj') { $dest = "models\$($p[1])"; $model = $false }  # small: the model's marker
     elseif ($p.Count -eq 4 -and $p[1] -eq 'styles') { $dest = "styles\$($p[2])\$($p[3])"; $model = $false }
-    else { throw "voices-info.txt: not <group>/<model>.onnx or <group>/styles/<voice>/<file>: $path" }
+    else { throw "voices-info.txt: not <group>/<model>.onnx, <group>/<model>.interj or <group>/styles/<voice>/<file>: $path" }
     [pscustomobject]@{ Hash = $hash; Size = $size; Path = $path; Group = $p[0]; Dest = $dest; Model = $model }
 }
 $groups = @($files | ForEach-Object Group | Select-Object -Unique)
@@ -212,7 +213,7 @@ if ($nowhere) {
 # 6. What the setup installs: voices.iss (numbers for its pages, and the small files) and voices-code.iss (every file,
 #    for its [Code]).
 $bytes = [long]($models | Measure-Object Size -Sum).Sum
-$voiceCount = @($files | Where-Object { -not $_.Model } | ForEach-Object { $_.Dest.Split('\')[1] } | Select-Object -Unique).Count
+$voiceCount = @($files | Where-Object { $_.Dest -like 'styles\*' } | ForEach-Object { $_.Dest.Split('\')[1] } | Select-Object -Unique).Count
 $iss = [Collections.Generic.List[string]]::new()
 $iss.Add('; Written by tools\Build-Installer.ps1 for this build: do not edit.')
 $iss.Add("#define Source `"$Source`"")
@@ -227,6 +228,9 @@ $iss.Add('')
 $iss.Add('[Files]')
 foreach ($g in $included) {
     $iss.Add("Source: $(Quote (Join-Path $Build "voices\$g\styles\*")); DestDir: `"{app}\styles`"; Flags: ignoreversion recursesubdirs createallsubdirs")
+    if ($files | Where-Object { $_.Group -eq $g -and $_.Dest -like 'models\*.interj' }) {
+        $iss.Add("Source: $(Quote (Join-Path $Build "voices\$g\*.interj")); DestDir: `"{app}\models`"; Flags: ignoreversion")
+    }
 }
 [IO.File]::WriteAllLines((Join-Path $Build 'voices.iss'), $iss, (New-Object Text.UTF8Encoding $true))
 $code = [Collections.Generic.List[string]]::new()

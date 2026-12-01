@@ -677,7 +677,9 @@ bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<floa
   try {
     for (int attempt = 0; attempt < kShortTries; attempt++) {
       std::vector<float> pcm;
-      if (!RunWhole(ids, style, speed, [&pcm](const float* p, size_t n, double) { pcm.insert(pcm.end(), p, p + n); return true; }, true))
+      // 2026-12-01: the streaming pair has no whole-sentence session (RunWhole on it crashed the engine at its "Hi." warm-up).
+      auto collect = [&pcm](const float* p, size_t n, double) { pcm.insert(pcm.end(), p, p + n); return true; };
+      if (!(streaming_ ? RunStreaming(ids, style, speed, collect, true) : RunWhole(ids, style, speed, collect, true)))
         return false;
       double len = SoundingSeconds(pcm);
       if (len < bestLen) { bestLen = len; best.swap(pcm); }

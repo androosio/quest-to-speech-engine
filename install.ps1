@@ -23,8 +23,10 @@ so it needs no PowerShell and also installs under Wine. Keep the two in step (th
 #>
 # -MaxModels: models the engine keeps loaded at once in a process (least recently used unloaded first; 0 = unlimited).
 #   Default (-1, not written to the tokens): auto, a tenth of the PC's RAM / ~200 MB per model, at least 2 (16 GB -> 8).
+# -DirectPlayback (default 1 since 2026-12-01, owner; -DirectPlayback 0 turns it off): in WoW the engine plays its own 24 kHz audio on the default Windows output and gives WoW silence
+#   of the same length (WoW asks SAPI for 16 kHz, which caps voices at 8 kHz). WoW's master volume/mute and sound device don't apply.
 # -IdleMinutes: unload a model unused for this long (0 = never). Each loaded c5 model is ~195 MB in WoW; a reload ~0.55 s.
-param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15,
+param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
       [switch]$Register, [switch]$Unregister, [string]$App = 'C:\Program Files\StyleTTS2 Voices', [string]$LogFile)
 $ErrorActionPreference = 'Stop'
 # Run by the setup (-LogFile): the error goes in the log and the exit code is 1; run by hand, errors show as usual.
@@ -177,6 +179,7 @@ foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction S
     New-ItemProperty $key 'ShoutBlend' -Value $ShoutBlend -PropertyType DWord -Force | Out-Null
     if ($MaxModels -ge 0) { New-ItemProperty $key 'MaxModels' -Value $MaxModels -PropertyType DWord -Force | Out-Null }
     New-ItemProperty $key 'IdleMinutes' -Value $IdleMinutes -PropertyType DWord -Force | Out-Null
+    New-ItemProperty $key 'DirectPlayback' -Value $DirectPlayback -PropertyType DWord -Force | Out-Null
     Set-ItemProperty "$key\Attributes" 'Name' $name
     Set-ItemProperty "$key\Attributes" 'Gender' $gender
     Set-ItemProperty "$key\Attributes" 'Age' 'Adult'

@@ -80,8 +80,8 @@ type
   { A file of the voices (installer\voices-info.txt), and what is installed in its place. }
   TVoiceFile = record
     Group: String;      { its accent group (folder on Hugging Face) }
-    Path: String;       { on Hugging Face: <group>/<model>.onnx, <group>/styles/<voice>/<file> }
-    Dest: String;       { in the install folder: models\<model>.onnx, styles\<voice>\<file> }
+    Path: String;       { on Hugging Face: <group>/<model>.onnx (+ .interj), <group>/styles/<voice>/<file> }
+    Dest: String;       { in the install folder: models\<model>.onnx (+ .interj), styles\<voice>\<file> }
     Hash: String;       { SHA-256 }
     Size: Int64;
     Model: Boolean;     { a model, downloaded; else a small file this setup holds }
@@ -141,9 +141,9 @@ begin
   VoiceFiles[N].Installed := '';
   VoiceFiles[N].InstalledSize := 0;
   if VoiceGroups.IndexOf(Group) < 0 then VoiceGroups.Add(Group);
-  if not Model then begin
-    SmallDests.Add(Dest);
-    { styles\<voice>\<file> }
+  if not Model then SmallDests.Add(Dest);
+  if not Model and (CompareText(Copy(Dest, 1, Length('styles\')), 'styles\') = 0) then begin
+    { styles\<voice>\<file> (else models\<model>.interj, the model's marker) }
     Voice := Copy(Dest, Length('styles\') + 1, Length(Dest));
     Slash := Pos('\', Voice);
     if Slash > 0 then Voice := Copy(Voice, 1, Slash - 1);
@@ -631,6 +631,26 @@ begin
   end;
 end;
 
+{ The Hub's download count (huggingface.co/docs/hub/models-download-stats): Hugging Face counts one download per request
+  for the repository's top-level config.json and none for the models themselves, so a run that downloads a model asks
+  for config.json once, first. Runs that download nothing (all up to date, or every model from a voices folder beside
+  the setup) are not counted, nor are placeholder builds. A failure is only logged. }
+var
+  DownloadCounted: Boolean;
+
+procedure CountDownload;
+begin
+  if DownloadCounted or ({#Placeholder} = 1) then Exit;
+  DownloadCounted := True;
+  try
+    DeleteFile(ExpandConstant('{tmp}\hub-config.json'));
+    DownloadTemporaryFile('{#Source}/resolve/{#Revision}/config.json', 'hub-config.json', '', nil);
+    Log('Counted on the Hub: config.json');
+  except
+    Log('Counting on the Hub failed (ignored): ' + GetExceptionMessage);
+  end;
+end;
+
 { One model into the downloads folder, checked against its SHA-256: there already from a setup that stopped, else from
   the voices folder beside the setup, else downloaded. A failed download is tried again, 5 times in all, waiting a
   little longer each time; then the player is asked whether to keep trying. False: they chose to stop. }
@@ -656,6 +676,7 @@ begin
   end;
   TempName := VoiceFiles[I].Path;
   StringChangeEx(TempName, '/', '_', True);
+  CountDownload;
   Log('Downloading ' + ModelUrl(I));
   Attempt := 0;
   Done := False;
@@ -712,8 +733,18 @@ procedure RemoveStaleVoiceFiles;
 var
   I: Integer;
   Found: TFindRec;
-  Dir: String;
+  Dir, Marker: String;
 begin
+  { A model of this setup without its marker here (models\<model>.interj): a marker left from before is removed, else
+    the engine would treat the model as trained with the interjection table. }
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+    if VoiceFiles[I].Model and (CompareText(ExtractFileExt(VoiceFiles[I].Dest), '.onnx') = 0) then begin
+      Marker := ChangeFileExt(VoiceFiles[I].Dest, '.interj');
+      if (SmallDests.IndexOf(Marker) < 0) and FileExists(InstalledPath(Marker)) then begin
+        Log('Removing ' + Marker + ' (not in this setup)');
+        DeleteFile(InstalledPath(Marker));
+      end;
+    end;
   for I := 0 to VoiceDirs.Count - 1 do begin
     Dir := 'styles\' + VoiceDirs[I] + '\';
     if FindFirst(InstalledPath(Dir + '*'), Found) then
@@ -778,6 +809,7 @@ begin
       if Copy(Unlisted[I], 1, 7) = 'models\' then begin
         DeleteOrtCaches(Unlisted[I]);
         DeleteFile(InstalledPath(Unlisted[I]));
+        DeleteFile(InstalledPath(ChangeFileExt(Unlisted[I], '.interj')));  { its marker, if any }
       end else
         DelTree(InstalledPath(Unlisted[I]), True, True, True);
     end;
@@ -985,7 +1017,7 @@ begin
   RegWriteStringValue(HKLM64, Key, 'StyleDir', StyleDir);
   RegWriteStringValue(HKLM64, Key, 'DataDir', AppPath);
   RegWriteDWordValue(HKLM64, Key, 'Threads', 0);
-  RegWriteDWordValue(HKLM64, Key, 'ShoutBlend', 50);
+  RegWriteDWordValue(HKLM64, Key, 'ShoutBlend', 20);  // 2026-11-30: 50 made quest text jump between two voices on every '!' sentence; owner: 20 'MUCH better'
   if MaxModels >= 0 then RegWriteDWordValue(HKLM64, Key, 'MaxModels', MaxModels);
   RegWriteDWordValue(HKLM64, Key, 'IdleMinutes', IdleMinutes);
   RegWriteStringValue(HKLM64, Key + '\Attributes', 'Name', Name);

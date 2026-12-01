@@ -27,13 +27,20 @@ understands these codes at the start of the text:
 | `{sp:N}` | speaker N (style files `styles/<model>/<N>_calm.bin`, `<N>_shout.bin`) |
 | `{trim}` | drop the model's ~0.2 s of leading silence from the first sentence |
 | `{pre}` | prefetch: synthesise the text's sentences into a cache in the background, return no audio |
+| `{u:N}` | ignored; makes every request unique, because WoW replays an identical request (voice, text, rate) from its own cache, which direct playback leaves silent |
+| `{stop}` | stop the line the engine is playing itself (direct playback) with a short fade; the addon sends it silently |
 
 A text with nothing speakable (`{sp:0}.`) renders no audio: the addon uses it to load a voice's model early.
 
 ## Voice token values (written by install.ps1)
 
 `ModelPath`, `StyleDir`, `DataDir`, `EspeakVoice` (en-us; en-029 for trolls), `Threads` (0 = physical cores - 2,
-clamped to 2-8), `ShoutBlend` (0-100, shout style mixed into sentences ending in "!"), `Streaming` (0/1).
+clamped to 2-8), `ShoutBlend` (0-100, shout style mixed into sentences ending in "!"), `Streaming` (0/1, default 1:
+used when the `.front.onnx` + `.gen.onnx` pair is installed), `DirectPlayback` (0/1, default 1: in WoW the engine
+plays its own 24 kHz audio through WASAPI and hands WoW silence of the same length, because WoW asks SAPI for 16 kHz;
+WoW's master volume, mute and sound device then don't apply; WASAPI failure falls back to the normal path).
+When the caller asks for another rate the engine resamples itself (`src/st2resample.h`, Kaiser sinc): SAPI's own
+converter has no anti-alias filter.
 Engine log: `%LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log` (load time, memory, time to first speech per line).
 
 ## Building

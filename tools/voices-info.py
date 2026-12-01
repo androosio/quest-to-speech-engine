@@ -12,8 +12,11 @@ voices-info.txt (committed; tools/Build-Installer.ps1 reads it) has one line per
     <group>/styles/<voice>/<N>_calm.bin    a voice's style files (1 KB per speaker and style), its model.txt (the
     <group>/styles/<voice>/model.txt       name of the model it speaks with) and espeak.txt (its espeak-ng voice):
     <group>/styles/<voice>/espeak.txt      small, so the setup holds them
+    <group>/<model>.interj                 (2026-11-30) empty marker: the model was trained with the interjection table
+                                           (short-word top-up); the engine looks for it beside the model. Small, held
+                                           by the setup, installed as models\\<model>.interj
 
-The setup installs them as install.ps1 expects: models\\<model>.onnx and styles\\<voice>\\<file> in
+The setup installs them as install.ps1 expects: models\\<model>.onnx (+ .interj) and styles\\<voice>\\<file> in
 C:\\Program Files\\StyleTTS2 Voices, one Windows voice per styles\\<voice> folder.
 
 VOICES is either that layout or install.ps1's (models\\ and styles\\, as st2sapi_build\\out): there, a voice's group is
@@ -44,7 +47,7 @@ MODEL_ENDINGS = (".front.onnx", ".gen.onnx", ".onnx")
 HEADER = """\
 # voices-info: every file of the voice models the setup installs, as published on Hugging Face.
 # Written by tools/voices-info.py ({source}); read by tools/Build-Installer.ps1. Do not edit by hand.
-# <sha256> <size> <path in the repository: <group>/<model>.onnx, <group>/styles/<voice>/<file>>
+# <sha256> <size> <path in the repository: <group>/<model>.onnx (+ .interj), <group>/styles/<voice>/<file>>
 """
 
 
@@ -96,9 +99,12 @@ def read_local(voices):
                 continue
             for f in fs:
                 files[f"{model}/{f.name}"] = f
+            interj = voices / "models" / f"{model}.interj"
+            if interj.is_file():
+                files[f"{model}/{interj.name}"] = interj
     else:  # the Hugging Face layout
         for g in sorted(p for p in voices.iterdir() if p.is_dir() and not p.name.startswith(".")):
-            for f in sorted(g.glob("*.onnx")):
+            for f in sorted(g.glob("*.onnx")) + sorted(g.glob("*.interj")):
                 files[f"{g.name}/{f.name}"] = f
             for f in sorted((g / "styles").glob("*/*")):
                 if f.is_file():
@@ -111,7 +117,8 @@ def check(paths, small_text):
     Returns the problems."""
     models = {model_name(p.split("/")[-1]) for p in paths if p.count("/") == 1 and model_name(p)}
     voices = sorted({tuple(p.split("/")[:3]) for p in paths if p.count("/") == 3})
-    problems = []
+    problems = [f"{p}: no {p[:-len('.interj')]}.onnx beside it" for p in paths
+                if p.count("/") == 1 and p.endswith(".interj") and model_name(p.split("/")[1][:-len(".interj")] + ".onnx") not in models]
     for group, _, voice in voices:
         base = f"{group}/styles/{voice}"
         if not any(p.endswith("_calm.bin") for p in paths if p.startswith(base + "/")):
@@ -206,7 +213,8 @@ def cmd_hf(args):
                 url = part[part.index("<") + 1: part.index(">")]
     files = {e["path"]: e for e in entries if e["type"] == "file"}
     wanted = {p: e for p, e in files.items()
-              if (p.count("/") == 1 and model_name(p.split("/")[1])) or (p.count("/") == 3 and p.split("/")[1] == "styles")}
+              if (p.count("/") == 1 and (model_name(p.split("/")[1]) or p.endswith(".interj")))
+              or (p.count("/") == 3 and p.split("/")[1] == "styles")}
     if not wanted:
         sys.exit(f"no <group>/<model>.onnx or <group>/styles/<voice>/ files in {repo} at {revision}")
     info, texts = {}, {}

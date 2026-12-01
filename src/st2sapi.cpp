@@ -54,6 +54,8 @@
 #include <vector>
 
 #include "st2core.h"
+#include "st2resample.h"
+#include "st2play.h"
 
 // {6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}
 static const CLSID CLSID_St2Engine = {0x6b0e7e21, 0x5c3f, 0x4d8a, {0x9f, 0x0b, 0x2a, 0x4c, 0x1e, 0x9d, 0x7b, 0x31}};
@@ -208,6 +210,18 @@ struct Pipeline {
   bool finished = false, failed = false; std::atomic<bool> abort{false};
 };
 
+// 2026-12-01: the rate the engine delivers: the caller's own when it asks for plain 16 bit mono PCM at 8-48 kHz (WoW asks for
+// 16 kHz), so SAPI converts nothing (its converter has no anti-alias filter); otherwise the model's 24 kHz.
+static int OutRate(const GUID* id, const WAVEFORMATEX* t) {
+  if (id && *id == SPDFID_WaveFormatEx && t && t->wFormatTag == WAVE_FORMAT_PCM && t->nChannels == 1 && t->wBitsPerSample == 16 &&
+      t->nSamplesPerSec >= 8000 && t->nSamplesPerSec <= 48000) return (int)t->nSamplesPerSec;
+  return st2::kSampleRate;
+}
+
+// The direct player still playing (st2play.h), process-wide: a new line or a {stop} request cuts it.
+static std::mutex g_directM;
+static std::weak_ptr<st2::DirectPlayer> g_directLast;
+
 class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
  public:
   St2Engine() { g_objects++; }
@@ -234,7 +248,8 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
     voice_ = TokenString(tok, L"EspeakVoice", "en-us");
     LoadGains();
-    streaming_ = TokenDword(tok, L"Streaming", 0) != 0;
+    streaming_ = TokenDword(tok, L"Streaming", 1) != 0;  // 2026-12-01: default on: a model streams when its .front/.gen pair is installed
+    direct_ = TokenDword(tok, L"DirectPlayback", 1) != 0;  // default ON (owner 2026-12-01); 0 = through SAPI/WoW
     shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
     threads_ = (int)TokenDword(tok, L"Threads", 0);
     if (threads_ <= 0) threads_ = AutoThreads();
@@ -271,17 +286,37 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   }
 
   // ISpTTSEngine
-  STDMETHODIMP GetOutputFormat(const GUID*, const WAVEFORMATEX*, GUID* fmtId, WAVEFORMATEX** wfx) override {
+  STDMETHODIMP GetOutputFormat(const GUID* targetId, const WAVEFORMATEX* target, GUID* fmtId, WAVEFORMATEX** wfx) override {
     if (!fmtId || !wfx) return E_POINTER;
+    // 2026-12-01: in game the voice sounds like a lower sample rate (owner's recording: -8..-10 dB at 5-11 kHz and images above
+    // 12 kHz that a 24 kHz engine can't make): log the format the caller (WoW's audio output) asks SAPI for, once per format.
+    {
+      std::string t = !target ? std::string("none") : Fmt("tag %u, %lu Hz, %u bit, %u ch", (unsigned)target->wFormatTag,
+          (unsigned long)target->nSamplesPerSec, (unsigned)target->wBitsPerSample, (unsigned)target->nChannels);
+      std::string id = !targetId ? "null" : *targetId == SPDFID_WaveFormatEx ? "WaveFormatEx" : *targetId == SPDFID_Text ? "Text" :
+          *targetId == GUID_NULL ? "GUID_NULL" : "other";
+      static std::mutex fm; static std::set<std::string> seen;
+      std::lock_guard<std::mutex> lk(fm);
+      if (seen.insert(id + t).second) Log(Fmt("output format asked for: %s, %s -> the engine delivers %d Hz 16 bit mono", id.c_str(), t.c_str(), OutRate(targetId, target)));
+    }
+    const DWORD outRate = (DWORD)OutRate(targetId, target);
     *fmtId = SPDFID_WaveFormatEx;
     auto* w = (WAVEFORMATEX*)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
     if (!w) return E_OUTOFMEMORY;
-    w->wFormatTag = WAVE_FORMAT_PCM; w->nChannels = 1; w->nSamplesPerSec = st2::kSampleRate; w->wBitsPerSample = 16;
-    w->nBlockAlign = 2; w->nAvgBytesPerSec = st2::kSampleRate * 2; w->cbSize = 0;
+    w->wFormatTag = WAVE_FORMAT_PCM; w->nChannels = 1; w->nSamplesPerSec = outRate; w->wBitsPerSample = 16;
+    w->nBlockAlign = 2; w->nAvgBytesPerSec = outRate * 2; w->cbSize = 0;
     *wfx = w; return S_OK;
   }
 
-  STDMETHODIMP Speak(DWORD, REFGUID, const WAVEFORMATEX*, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) override {
+  STDMETHODIMP Speak(DWORD, REFGUID, const WAVEFORMATEX* fmt, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) override {
+    // {stop} (2026-12-01): the addon stopped reading (window closed): WoW's StopSpeakingText can't reach audio the engine
+    // plays itself, so the addon follows it with a silent "{stop}" request. Cut the direct playback; say nothing.
+    for (const SPVTEXTFRAG* f = frags; f; f = f->pNext)
+      if (f->pTextStart && Utf8(f->pTextStart, f->ulTextLen).find("{stop}") != std::string::npos) {
+        std::lock_guard<std::mutex> lk(g_directM);
+        if (auto old = g_directLast.lock()) { old->Stop(); Log("stop: direct playback cut"); }
+        return S_OK;
+      }
     // The model first, before parsing: also for the addon's silent "{sp:0}." preload ping, so it reloads an unloaded model.
     auto tStart = std::chrono::steady_clock::now();
     std::shared_ptr<st2::Engine> engine = Eng();
@@ -306,6 +341,8 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         size_t c;
         if ((c = text.find("{pre}")) != std::string::npos) { prefetch = true; text.erase(c, 5); }
         if ((c = text.find("{trim}")) != std::string::npos) { trimCode = true; text.erase(c, 6); }
+        // {u:N}: the addon's per-request counter (2026-12-01), so WoW never replays an identical request from its cache.
+        if ((c = text.find("{u:")) != std::string::npos) { size_t e = text.find('}', c); if (e != std::string::npos) text.erase(c, e - c + 1); }
       }
       for (auto& s : st2::SplitSentences(text)) { Piece p; p.text = s; p.speed = speed; p.volume = volume; pieces.push_back(p); }
     }
@@ -325,7 +362,9 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         for (int i = 0; i < st2::kStyleDim; i++) st[i] = (1 - shoutBlend_) * calm[i] + shoutBlend_ * shout[i];
       return st;
     };
-    auto keyFor = [&](const Piece& p) { return model_ + "|" + std::to_string(speaker) + "|" + std::to_string((int)(p.speed * 100)) + "|" + p.text; };
+    // The style folder is part of the key (2026-12-01): a model's male and female voices share it and both have a speaker N,
+    // so Tyrande's prefetched sentence was played as Malfurion's (night elf female/male sp:4, same quest line).
+    auto keyFor = [&](const Piece& p) { return model_ + "|" + styleDir_ + "|" + std::to_string(speaker) + "|" + std::to_string((int)(p.speed * 100)) + "|" + p.text; };
     if (prefetch) {
       std::lock_guard<std::mutex> lk(g_pre.m);
       if (!g_pre.started) { std::thread(PrefetchWorker).detach(); g_pre.started = true; }
@@ -393,11 +432,39 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       std::lock_guard<std::mutex> lk(pl->m); pl->finished = true; pl->cv.notify_all();
     }).detach();
 
-    std::vector<int16_t> buf;
+    // The format SAPI agreed (GetOutputFormat): 16 bit mono at the caller's rate; other rates go through st2::Resampler.
+    const int outRate = (fmt && fmt->wFormatTag == WAVE_FORMAT_PCM && fmt->nChannels == 1 && fmt->wBitsPerSample == 16 &&
+                         fmt->nSamplesPerSec >= 8000 && fmt->nSamplesPerSec <= 48000) ? (int)fmt->nSamplesPerSec : st2::kSampleRate;
+    st2::Resampler rs(st2::kSampleRate, outRate);
+    std::vector<int16_t> buf; std::vector<float> res;
+    // 2026-12-01 direct playback (token DirectPlayback=1, WoW only): the engine plays the 24 kHz audio itself and the caller gets
+    // silence of the same length. ST2_DIRECT=1/0 (environment) forces it on/off in any process; ST2_DIRECT_MUTE=1 plays zeros (tests).
+    std::shared_ptr<st2::DirectPlayer> dp;
+    if (DirectWanted() && chars > 1) {  // not for the addon's silent "{sp:0}." preload ping
+      std::lock_guard<std::mutex> lk(g_directM);
+      if (auto old = g_directLast.lock()) old->Stop();  // a new line cuts the one still playing
+      const char* mu = getenv("ST2_DIRECT_MUTE");
+      dp = st2::DirectPlayer::Start(st2::kSampleRate, mu && *mu == '1');
+      if (!dp->ok()) { static std::atomic<bool> told{false}; if (!told.exchange(true)) Log("direct playback unavailable (" + dp->err() + "): normal path"); dp.reset(); }
+      else g_directLast = dp;
+    }
+    size_t inTotal = 0, silenceOut = 0; std::vector<float> zeros;
+    auto write = [&](const std::vector<float>& x) {  // false: aborted or the site refused
+      buf.resize(x.size());
+      for (size_t i = 0; i < x.size(); i++) buf[i] = (int16_t)(SoftLimit(x[i]) * 32767.f);
+      // Write in ~100 ms chunks so an abort is noticed quickly.
+      for (size_t off = 0; off < buf.size(); off += outRate / 10) {
+        if (site->GetActions() & SPVES_ABORT) return false;
+        ULONG n = (ULONG)std::min<size_t>(outRate / 10, buf.size() - off) * 2, written = 0;
+        if (FAILED(site->Write(buf.data() + off, n, &written))) return false;
+      }
+      return true;
+    };
     double firstAudio = -1; size_t samples = 0; bool aborted = false;
     auto logLine = [&]() {
-      Log(Fmt("line %s sp:%d %zu chars: first speech %.2fs, done %.2fs for %.1fs audio%s", model_.c_str(), speaker, chars,
-              firstAudio, Secs(tStart), samples / (double)st2::kSampleRate, aborted ? " (stopped early)" : ""));
+      Log(Fmt("line %s sp:%d %zu chars: first speech %.2fs, done %.2fs for %.1fs audio%s%s", model_.c_str(), speaker, chars,
+              firstAudio, Secs(tStart), samples / (double)st2::kSampleRate, aborted ? " (stopped early)" : "",
+              dp ? Fmt(" (direct playback, 24 kHz; SAPI volume %u)", (unsigned)vol).c_str() : ""));
     };
     for (;;) {
       std::vector<float> pcm;
@@ -418,15 +485,22 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       // first speech, not a SAPI <silence> piece (all zeros; the addon starts each line with a 0 ms one)
       if (firstAudio < 0 && std::any_of(pcm.begin(), pcm.end(), [](float x) { return x != 0.f; })) firstAudio = Secs(tStart);
       samples += pcm.size();
-      buf.resize(pcm.size());
-      for (size_t i = 0; i < pcm.size(); i++) buf[i] = (int16_t)(SoftLimit(pcm[i]) * 32767.f);
-      // Write in ~100 ms chunks so an abort is noticed quickly.
-      for (size_t off = 0; off < buf.size(); off += st2::kSampleRate / 10) {
-        if (site->GetActions() & SPVES_ABORT) { pl->abort = true; aborted = true; logLine(); return S_OK; }
-        ULONG n = (ULONG)std::min<size_t>(st2::kSampleRate / 10, buf.size() - off) * 2, written = 0;
-        if (FAILED(site->Write(buf.data() + off, n, &written))) { pl->abort = true; return S_OK; }
+      if (dp) {
+        std::vector<int16_t> d(pcm.size());
+        for (size_t i = 0; i < pcm.size(); i++) d[i] = (int16_t)(SoftLimit(pcm[i]) * 32767.f);
+        dp->Push(d.data(), d.size());
+        inTotal += pcm.size();
+        size_t want = (size_t)((unsigned long long)inTotal * outRate / st2::kSampleRate);
+        zeros.assign(want - silenceOut, 0.f); silenceOut = want;
+        if (!write(zeros)) { dp->Stop(); pl->abort = true; aborted = (site->GetActions() & SPVES_ABORT) != 0; if (aborted) logLine(); return S_OK; }
+        continue;
       }
+      res.clear(); rs.Push(pcm.data(), pcm.size(), &res);
+      if (!write(res)) { pl->abort = true; aborted = (site->GetActions() & SPVES_ABORT) != 0; if (aborted) logLine(); return S_OK; }
     }
+    res.clear(); if (!dp) rs.Flush(&res);
+    if (!res.empty()) write(res);
+    if (dp) dp->Finish();  // the player plays the rest on its own thread; the caller's silent stream runs as long
     logLine();
     return S_OK;
   }
@@ -480,6 +554,16 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   std::map<int, float> gains_;  // speaker -> linear gain (gains.txt)
   int threads_ = 0;
   bool streaming_ = false;
+  bool direct_ = false;  // token DirectPlayback
+  // Direct playback for this call: ST2_DIRECT=1/0 forces it; else the token, and only in WoW (a file render must stay in SAPI).
+  bool DirectWanted() const {
+    const char* e = getenv("ST2_DIRECT");
+    if (e && *e) return *e == '1';
+    if (!direct_) return false;
+    char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    const char* b = strrchr(exe, '\\'); b = b ? b + 1 : exe;
+    return _strnicmp(b, "wow", 3) == 0;
+  }
   float shoutBlend_ = 0.f;
 };
 
