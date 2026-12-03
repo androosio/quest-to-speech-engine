@@ -311,7 +311,7 @@ static std::string OptimizedCachePath(const std::string& model) {
 }
 
 // 2026-12-03: a model's cache is named after its size and time, so every update of a model left the old cache behind
-// (~200 MB each: 12 GB on the dev PC). Before a new cache is written, the model's other caches go: every
+// (~200 MB each: 12 GB on the dev PC). Each time a model is loaded, its other caches go: every
 // <model file>.<digits>.ort in the folder but `cache` itself. One still being read by another process stays (the
 // delete fails) and goes the next time. Two different copies of a same-named model (a dev build beside an install)
 // replace each other's cache: each then optimises again when it loads (~1 s).
@@ -366,6 +366,7 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
 #endif
   }
   std::string cache = OptimizedCachePath(path);
+  if (!cache.empty()) DeleteOldCaches(cache);  // on every load, not only when a new cache is written: old ones are there already
   if (!cache.empty() && FileExists(cache)) {
     std::ifstream f(cache, std::ios::binary | std::ios::ate);
     bytes->resize((size_t)f.tellg()); f.seekg(0); f.read(bytes->data(), (std::streamsize)bytes->size());
@@ -374,7 +375,6 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
     so.AddConfigEntry("session.use_ort_model_bytes_for_initializers", "1");
     return std::make_unique<Ort::Session>(env, bytes->data(), bytes->size(), so);
   }
-  if (!cache.empty()) DeleteOldCaches(cache);  // this model changed (or is new here): its older caches are of no use
 #ifdef _WIN32
   std::wstring wcache = Wide(cache);
   if (!cache.empty()) so.SetOptimizedModelFilePath(wcache.c_str());
