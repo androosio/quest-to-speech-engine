@@ -13,8 +13,8 @@
 ; the models each time; without it (install.ps1's install) they are hashed once, on a progress page.
 
 #include "common.iss"
-; Source, Revision, Placeholder, GroupCount, VoiceCount, ModelCount, DownloadSize, DownloadBytes, and the voices'
-; small files ([Files]), as the build writes them.
+; Source, Revision, Placeholder, GroupCount, VoiceCount, ModelCount, DownloadSize, DownloadBytes, VoicesVersion, and the
+; voices' small files ([Files]), as the build writes them.
 #include Build + "\voices.iss"
 
 [Setup]
@@ -1061,13 +1061,13 @@ begin
   if Data <> '' then Result := String(Data);
 end;
 
-{ One Windows voice for a styles\<voice> folder, with the values install.ps1 writes (README: "Voice token values"). }
-procedure RegisterVoice(Voice: String; MaxModels, IdleMinutes: Integer);
+{ One Windows voice, the token {#TokenPrefix}<Token> named Name, speaking with the styles\<voice> folder Voice, with the
+  values install.ps1 writes (README: "Voice token values"). }
+procedure RegisterVoiceAs(Token, Name, Voice: String; MaxModels, IdleMinutes: Integer);
 var
-  Key, Name, StyleDir, Model, ModelPath, Gender: String;
+  Key, StyleDir, Model, ModelPath, Gender: String;
 begin
-  Key := '{#Tokens}\{#TokenPrefix}' + Voice;
-  Name := 'StyleTTS2 ' + PrettyName(Voice);
+  Key := '{#Tokens}\{#TokenPrefix}' + Token;
   StyleDir := AppPath + '\styles\' + Voice;
   { A voice's own model (models\<model>.onnx; model.txt names a shared accent-group one) wins over model.onnx. }
   Model := FirstLine(StyleDir + '\model.txt', Voice);
@@ -1094,6 +1094,12 @@ begin
   Log('Registered ' + Name + ' (' + ModelPath + ')');
 end;
 
+{ The Windows voice for a styles\<voice> folder: StyleTTS2 <Voice>. }
+procedure RegisterVoice(Voice: String; MaxModels, IdleMinutes: Integer);
+begin
+  RegisterVoiceAs(Voice, 'StyleTTS2 ' + PrettyName(Voice), Voice, MaxModels, IdleMinutes);
+end;
+
 { What install.ps1 -Register did: trusts engine.cer, registers the engine's COM class and one Windows voice per
   styles\<voice> folder (all removed first, so after an update they match the folders exactly).
   /MAXMODELS=n and /IDLEMINUTES=n on the setup's command line set those values (default: the engine's auto, and 15). }
@@ -1101,6 +1107,7 @@ procedure RegisterVoices;
 var
   MaxModels, IdleMinutes, Count: Integer;
   Found: TFindRec;
+  First: String;
 begin
   WizardForm.StatusLabel.Caption := 'Registering the voices with Windows...';
   MaxModels := StrToIntDef(ExpandConstant('{param:MaxModels|-1}'), -1);
@@ -1125,6 +1132,7 @@ begin
       repeat
         if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and (Found.Name <> '.') and (Found.Name <> '..') then begin
           RegisterVoice(Found.Name, MaxModels, IdleMinutes);
+          if Count = 0 then First := Found.Name;
           Count := Count + 1;
         end;
       until not FindNext(Found);
@@ -1132,6 +1140,11 @@ begin
       FindClose(Found);
     end;
   Log(IntToStr(Count) + ' voices registered');
+  { The voices' version as one more voice, "Quest To Speech StyleTTS2 Voices <version>": WoW tells addons only the
+    voices' names, and the addon tells older voices by it. It speaks as the first voice, should anyone pick it. (Not
+    the old voicepack's "Quest To Speech Voices <version>": the two install side by side.) }
+  if Count > 0 then
+    RegisterVoiceAs('version', '{#AppName} {#VoicesVersion}', First, MaxModels, IdleMinutes);
   if Count = 0 then
     SuppressibleMsgBox('The voice engine is installed, but no voices are: run this setup again.', mbError, MB_OK, IDOK);
 end;

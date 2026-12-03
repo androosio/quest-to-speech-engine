@@ -7,7 +7,7 @@
 # Everything the build takes in is pinned: the actions by commit, the downloads (onnxruntime, espeak-ng, Inno Setup) by
 # SHA-256. To update one, change its version and its commit or hash together.
 # The zip holds the engine only (no voices): unzip it, put voice packs in styles\ and models\, run install.ps1 as admin.
-# The setup's voices: installer/voices-info.txt and installer/voices-source.json (while that is a placeholder, the
+# The setup's voices: installer/voices-info.txt, voices-version.txt and voices-source.json (while that is a placeholder, the
 # setup has no voices: tools/Build-Installer.ps1 only warns).
 name: Release
 

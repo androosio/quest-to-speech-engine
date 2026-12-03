@@ -26,8 +26,15 @@ ESPEAK below); voices-info.txt then describes DIR. Without --stage a voice witho
 
 'hf' reads installer/voices-source.json (repo, revision) unless given: the small files are downloaded to hash them
 (LFS files carry their SHA-256). Standard library only.
+
+installer/voices-version.txt (committed beside voices-info.txt) gets the version of this set of voices, yyyy.MM.dd.HHmm
+(UTC): the commit's date for 'hf', the time of the run for 'local'; kept as it was when the list of files is unchanged.
+The setup registers one more Windows voice, "Quest To Speech StyleTTS2 Voices <version>", as WoW tells addons only the
+voices' names; the addon (qts-addon-st2 tools/gen_st2_voices.py --version) is built with the version it was made for
+and tells players whose voices are older.
 """
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -40,6 +47,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INFO = ROOT / "installer" / "voices-info.txt"
+VERSION = ROOT / "installer" / "voices-version.txt"
 SOURCE = ROOT / "installer" / "voices-source.json"
 # espeak-ng voice of an accent group without an espeak.txt (by the start of the group's name; else en-us).
 ESPEAK = {"british": "en-gb-x-rp", "narrator": "en-gb-x-rp", "scottish": "en-gb-scotland", "caribbean": "en-029"}
@@ -135,9 +143,28 @@ def check(paths, small_text):
     return problems
 
 
-def write_info(entries, source):
-    """entries: {path: (sha256, size)}."""
+def version_from(timestamp):
+    """'2026-12-03T17:52:36.000Z' (or a datetime) -> '2026.12.03.1752'."""
+    if isinstance(timestamp, datetime.datetime):
+        timestamp = timestamp.strftime("%Y-%m-%dT%H:%M")
+    return f"{timestamp[0:4]}.{timestamp[5:7]}.{timestamp[8:10]}.{timestamp[11:13]}{timestamp[14:16]}"
+
+
+def listed(text):
+    """voices-info.txt's file lines, without its header."""
+    return [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+
+
+def write_info(entries, source, version):
+    """entries: {path: (sha256, size)}. version: this set's version, used only if the list of files changed."""
     lines = [f"{sha} {size} {path}" for path, (sha, size) in sorted(entries.items())]
+    old = listed(INFO.read_text(encoding="utf-8")) if INFO.exists() else None
+    kept = VERSION.read_text(encoding="utf-8").strip() if VERSION.exists() else ""
+    if old != lines or not kept:
+        VERSION.write_text(version + "\n", encoding="utf-8", newline="\n")
+        print(f"{VERSION.relative_to(ROOT)}: {version}" + (f" (was {kept})" if kept else ""))
+    else:
+        print(f"{VERSION.relative_to(ROOT)}: {kept} (the same files)")
     INFO.write_text(HEADER.format(source=source) + "\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     groups = sorted({p.split("/")[0] for p in entries})
     voices = sorted({p.split("/")[2] for p in entries if p.count("/") == 3})
@@ -188,7 +215,8 @@ def cmd_local(args):
     entries = {}
     for path, f in files.items():
         entries[path] = (sha256(f), f.stat().st_size)
-    write_info(entries, f"local {Path(args.stage or args.voices).name}")
+    write_info(entries, f"local {Path(args.stage or args.voices).name}",
+               version_from(datetime.datetime.now(datetime.timezone.utc)))
 
 
 def get(url):
@@ -229,7 +257,8 @@ def cmd_hf(args):
     problems = check(info, lambda p: texts.get(p))
     if problems:
         sys.exit(f"{repo} at {revision[:7]} is not usable:\n  " + "\n  ".join(problems))
-    write_info(info, f"hf {repo} at {revision}")
+    modified = json.loads(get(f"{api}/revision/{revision}")[0])["lastModified"]  # 2026-12-03T17:52:36.000Z
+    write_info(info, f"hf {repo} at {revision}", version_from(modified))
     if source.get("placeholder") or source["repo"] != repo:
         print(f"now set installer/voices-source.json: repo {repo!r}, placeholder false", file=sys.stderr)
 
