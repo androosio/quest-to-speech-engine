@@ -6,6 +6,18 @@
 //                           voice an octave down (phase vocoder), lowpassed at 600 Hz, under it.
 //   ghost                   ethereal (ethereal_fx.py rre(x, sr, 0.5, 'none')): reverse reverb (tail swells in before each word) + hall
 //                           reverb + 0.28 s echo at 50 % wet; the swell before the sentence's first word is cut so speech starts on time.
+//   ghostlight [wet]        2026-12-03 leaders round 5 (owner's picks, voicepack-v2/leaders_fx.py): Sylvanas = ghost (wet 0.15) + light hall
+//   ghostdemon [wet]        Lich King = ghost (wet 0.5) then the demon chain (dark + sub octave + dark hall)
+//   bighall                 Deathwing, Kil'jaeden = sub octave + bright great hall (rt60 1.6 s, tail low passed at 6 kHz, wet 0.13)
+//   dragon [rev]            Alexstrasza's dragon form = reverse reverb alone (rev 0.25) -> high pass 180 Hz + peak +7 dB @1.1 kHz ->
+//                           150 ms echo (feedback 0.3, mixed 0.3, repeats darker) -> faint bright room (0.6 s, 6 kHz, wet 0.025)
+//   revdemon [rev] [wet]    N'Zoth (owner's pick 'reverse 1.0 + much wetter hall'): reverse reverb alone (rev 1.0) then the demon chain
+//                           with a wetter hall (wet 0.20; the demon's is 0.10)
+// Trims (gains.txt is measured on the dry voice): loudness of each effect vs dry measured on the Python prototypes (pyloudnorm), relative
+// to the demon effect's engine-measured 3.4 LU (trim 0.676): ghostdemon = demon, bighall 0.24 LU less, ghostlight none, dragon +0.6 LU.
+// Checked with st2say on the voices that use them (3 lines each, vs dry): ghostlight -0.3, bighall -0.4 / -0.1, dragon +0.3, demon on
+// Kel'Thuzad -0.5; ghostdemon was -0.9, so its trim is 0.750 (not the demon's 0.676).
+// revdemon on N'Zoth (deep model): +0.5 LU with the demon's 0.676.
 // Each works on one whole sentence (float, 24 kHz) and returns a buffer that may be longer (reverb / echo tails): the caller plays the
 // first in.size() samples and mixes the rest into what follows (FxTail). Output peak = input peak (clamped to 0.95).
 #pragma once
@@ -97,6 +109,14 @@ inline Biquad LowShelf(double sr, double f0, double gainDb, double q) {  // as e
   double b0 = A * ((A + 1) - (A - 1) * c + s), b1 = 2 * A * ((A - 1) - (A + 1) * c), b2 = A * ((A + 1) - (A - 1) * c - s);
   double a0 = (A + 1) + (A - 1) * c + s, a1 = -2 * ((A - 1) + (A + 1) * c), a2 = (A + 1) + (A - 1) * c - s;
   Biquad b; b.b0 = b0 / a0; b.b1 = b1 / a0; b.b2 = b2 / a0; b.a1 = a1 / a0; b.a2 = a2 / a0; return b;
+}
+inline Biquad HighPass(double sr, double f0, double q) {  // RBJ cookbook (q 0.7071 = scipy butter(2, f0, 'highpass'))
+  double w = 2 * kPi * f0 / sr, al = std::sin(w) / (2 * q), c = std::cos(w), a0 = 1 + al;
+  Biquad b; b.b0 = (1 + c) / 2 / a0; b.b1 = -(1 + c) / a0; b.b2 = (1 + c) / 2 / a0; b.a1 = -2 * c / a0; b.a2 = (1 - al) / a0; return b;
+}
+inline Biquad PeakEq(double sr, double f0, double gainDb, double q) {  // RBJ peaking (leaders_fx._peak)
+  double A = std::pow(10, gainDb / 40), w = 2 * kPi * f0 / sr, al = std::sin(w) / (2 * q), c = std::cos(w), a0 = 1 + al / A;
+  Biquad b; b.b0 = (1 + al * A) / a0; b.b1 = -2 * c / a0; b.b2 = (1 - al * A) / a0; b.a1 = -2 * c / a0; b.a2 = (1 - al / A) / a0; return b;
 }
 inline double Peak(const std::vector<double>& v) { double p = 0; for (double x : v) p = std::max(p, std::fabs(x)); return p; }
 inline double Rms(const std::vector<double>& v) { double s = 0; for (double x : v) s += x * x; return v.empty() ? 0 : std::sqrt(s / v.size()); }
@@ -279,6 +299,17 @@ inline std::vector<float> Ghost(const std::vector<float>& in, double sr, double 
   return Finish(y, Peak(x), true);
 }
 
+// reverse reverb alone (leaders_fx.ghost reverse_only): the swell into each word, no hall or echo; same length as x
+inline std::vector<double> GhostRev(const std::vector<double>& x, double sr, double wet) {
+  std::vector<double> xr(x.rbegin(), x.rend());
+  const auto& h = Ir(sr, 0.9, 0.0, 0.35, 1); auto rv = Convolve(xr, h); std::reverse(rv.begin(), rv.end());
+  const size_t L = h.size() - 1; ScaleToRms(rv, Rms(x));
+  std::vector<double> y = x;
+  for (size_t i = 0; i < x.size() && L + i < rv.size(); i++) y[i] += 0.5 * wet * rv[L + i];
+  size_t f = (size_t)(0.03 * sr); for (size_t i = 0; i < f && i < y.size(); i++) y[i] *= (double)i / f;
+  return y;
+}
+
 // ---- halls (2026-12-03, demon_vrykul_fx.py): optional 'dark' (low shelf 160 Hz +3 dB, 2nd-order low pass 4.5 kHz), optional sub octave
 // (SubOctave on the darkened voice), then a noise-tail hall: rt60 s, tail low passed at lpHz, 15 ms pre-delay, mixed at 2 * wet of the
 // voice's RMS (earthen_fx._room / demon_vrykul_fx._hall). Levels calibrated on the game's word-offset decay.
@@ -306,9 +337,63 @@ inline std::vector<float> Hall(const std::vector<float>& in, double sr, bool dar
   return Finish(y, Peak(x), true);
 }
 
+// ---- Alexstrasza's dragon form (leaders_fx.dragon2 after ghost reverse_only; owner's pick 'H + reverse 0.25')
+// colour (2026-12-03, owner: 'alex dragon effect is too much. it sounds like a megaphone'): how much of the high pass + 1.1 kHz
+// peak: 1 = high pass 180 Hz + 7 dB (the first pick), 0 = none; in between both scale (high pass 60 + 120 c Hz, peak 7 c dB).
+inline std::vector<float> Dragon(const std::vector<float>& in, double sr, double rev, double colour = 1.0) {
+  std::vector<double> x(in.begin(), in.end()); if (x.empty()) return in;
+  std::vector<double> y = rev > 0 ? GhostRev(x, sr, rev) : x;
+  if (colour > 0.02) { HighPass(sr, 60 + 120 * colour, 0.70710678).Run(y); PeakEq(sr, 1100, 7.0 * colour, 0.6).Run(y); }
+  const size_t k = (size_t)std::lround(0.15 * sr); std::vector<double> e(y.size() + (size_t)(0.6 * sr), 0.0);
+  for (size_t i = 0; i < e.size(); i++) e[i] = (i >= k && i - k < y.size() ? y[i - k] : 0) + (i >= k ? 0.30 * e[i - k] : 0);
+  for (size_t i = e.size(); i-- > 1;) e[i] = 0.6 * e[i] + 0.4 * e[i - 1];  // repeats slightly darker
+  e[0] *= 0.6;
+  AddInto(y, e, 0.30);
+  auto w = Convolve(y, RoomIr(sr, 0.6, 6000, 7)); ScaleToRms(w, Rms(y));
+  AddInto(y, w, 2.0 * 0.025);
+  return Finish(y, Peak(x), true);
+}
+
+// loudness trim for the dragon effect: st2say on alexstrasza_dragon, 3 lines vs dry, colour 1 / 0.6 / 0.35 / 0.15 / 0: +0.3 / +0.2 / +0.6 / -0.4 / +0.3 LU
+inline float DragonTrim(double) { return 1.07f; }
+
+// ---- Alexstrasza's dragon form, round 5 (2026-12-03, owner: 'we need to replace the effect completely', from a description of
+// her in-game treatment: a warm, spacious hall/chamber that gives regal weight without a wash; no rhythmic echo; short early
+// reflections and light octave doubling on the grander lines; calm lines closer, shouts opening up wider).
+// aspect [wet] [rev]: optional reverse reverb swell (GhostRev, rev) -> early reflections (6 taps 9-43 ms, alternating sign, low passed
+// 6 kHz) -> warm hall (rt60 2.0 s, tail low passed 4.2 kHz, 15 ms pre-delay) at 2 * wet. A shout (sentence ending in '!') gets a
+// hall of 2.8 s at 1.6x the wet, stronger early reflections, and a light octave-down double (0.14 of the voice's RMS);
+// "aspectflat" = the same without the octave double.
+// slapMs (2026-12-03, owner on B and E: 'could you add a slapback delay too?'): one repeat that many ms later, no feedback, low passed
+// 4.5 kHz, at 0.28 of the voice, before the early reflections and the hall (so the room carries it too). 0 = none.
+// Config: aspect [wet] [rev] [slapMs].
+inline std::vector<float> Aspect(const std::vector<float>& in, double sr, double wet, double rev, bool shout, bool octave, double slapMs = 0) {
+  std::vector<double> x(in.begin(), in.end()); if (x.empty()) return in;
+  std::vector<double> y = rev > 0 ? GhostRev(x, sr, rev) : x;
+  const double rx = Rms(x);
+  if (shout && octave) { auto o = OctaveDown(x, sr); ScaleToRms(o, rx); AddInto(y, o, 0.14); }
+  if (slapMs > 0) {
+    std::vector<double> sl = y; LowPass(sr, 4500, 0.70710678).Run(sl);
+    AddInto(y, sl, 0.28, (size_t)std::lround(slapMs / 1000 * sr));
+  }
+  static const double tapMs[6] = {9, 14, 19, 26, 34, 43}, tapG[6] = {0.42, -0.34, 0.28, -0.22, 0.17, -0.12};
+  std::vector<double> er(y.size() + (size_t)(0.05 * sr), 0.0);
+  for (int t = 0; t < 6; t++) { const size_t d = (size_t)std::lround(tapMs[t] / 1000 * sr); for (size_t i = 0; i < y.size(); i++) er[i + d] += tapG[t] * y[i]; }
+  LowPass(sr, 6000, 0.70710678).Run(er);
+  auto hall = Convolve(y, RoomIr(sr, shout ? 2.8 : 2.0, 4200, 11)); ScaleToRms(hall, rx);
+  AddInto(y, er, shout ? 0.45 : 0.32);
+  AddInto(y, hall, 2.0 * wet * (shout ? 1.6 : 1.0));
+  return Finish(y, Peak(x), true);
+}
+
 // ---- per-voice config and dispatch
-struct Fx { std::string kind; double a = 0, b = 0; bool Any() const { return !kind.empty(); } };
-inline Fx Parse(const std::string& kind, double a, double b) { Fx f; f.kind = kind; f.a = a; f.b = b; return f; }
+struct Fx { std::string kind; double a = 0, b = 0, c = 0; bool shout = false; bool Any() const { return !kind.empty(); } };  // shout: this piece ends in '!'
+inline bool EndsInBang(const std::string& t) {  // the sentence's last mark, past closing quotes, asterisks, brackets and spaces
+  for (size_t i = t.size(); i-- > 0;) { char c = t[i]; if (c == '"' || c == '\'' || c == '*' || c == ')' || c == ' ') continue; return c == '!'; }
+  return false;
+}
+inline Fx Parse(const std::string& kind, double a, double b, double c = 0) { Fx f; f.kind = kind; f.a = a; f.b = b; f.c = c; return f; }
+inline float AspectTrim(const Fx&) { return 1.0f; }  // measured below
 inline std::vector<float> Apply(const Fx& fx, const std::vector<float>& x, double sr) {
   if (fx.kind == "cyborg") return Cyborg(x, sr, fx.a > 0 ? fx.a : 0.75, fx.b > 0 ? fx.b : 110);
   if (fx.kind == "suboct") {  // the low boost makes it ~2.2 LUFS louder than the dry voice (gains.txt is measured dry): trim 2 dB
@@ -316,7 +401,27 @@ inline std::vector<float> Apply(const Fx& fx, const std::vector<float>& x, doubl
   if (fx.kind == "ghost") return Ghost(x, sr, fx.a > 0 ? fx.a : 0.5);
   if (fx.kind == "demon") {  // owner's pick for dreadlord + fel brute: dark + sub octave + dark hall; ~3.4 LU louder than dry (gains are dry): trim
     auto y = Hall(x, sr, true, true, 1.0, 3000, 0.10); for (auto& v : y) v *= 0.676f; return y; }
+  if (fx.kind == "ghostlight") return Hall(Ghost(x, sr, fx.a > 0 ? fx.a : 0.15), sr, false, false, 0.6, 4000, 0.04);
+  if (fx.kind == "ghostdemon") {
+    auto y = Hall(Ghost(x, sr, fx.a > 0 ? fx.a : 0.5), sr, true, true, 1.0, 3000, 0.10); for (auto& v : y) v *= 0.750f; return y; }
+  if (fx.kind == "revdemon") {
+    std::vector<double> xd(x.begin(), x.end()); if (xd.empty()) return x;
+    auto r = GhostRev(xd, sr, fx.a > 0 ? fx.a : 1.0); std::vector<float> rf(r.size()); for (size_t i = 0; i < r.size(); i++) rf[i] = (float)r[i];
+    auto y = Hall(rf, sr, true, true, 1.0, 3000, fx.b > 0 ? fx.b : 0.20); for (auto& v : y) v *= 0.676f; return y; }
+  if (fx.kind == "bighall") { auto y = Hall(x, sr, false, true, 1.6, 6000, 0.13); for (auto& v : y) v *= 0.695f; return y; }
+  if (fx.kind == "aspect" || fx.kind == "aspectflat") {
+    auto y = Aspect(x, sr, fx.a > 0 ? fx.a : 0.08, fx.b, fx.shout, fx.kind == "aspect", fx.c); const float t = AspectTrim(fx); for (auto& v : y) v *= t; return y; }
+  if (fx.kind == "dragon") {  // dragon [rev] [colour]: colour 0 = 1 (the first pick); "none" is any value up to 0.02
+    const double c = fx.b > 0 ? std::min(1.0, fx.b) : 1.0;
+    auto y = Dragon(x, sr, fx.a > 0 ? fx.a : 0.25, c); const float t = DragonTrim(c); for (auto& v : y) v *= t; return y; }
   return x;
+}
+// An end tail cut to maxLen samples, its last 60 % faded out (raised cosine). For the normal SAPI path, where the tail can't play under
+// the next line: the addon speaks one sentence per call, so a whole ghost tail (~2 s) held the next sentence back (2026-12-03).
+inline void CapTail(std::vector<float>& c, size_t maxLen) {
+  if (!maxLen || c.size() <= maxLen) return;
+  c.resize(maxLen); const size_t f = maxLen * 6 / 10, s0 = maxLen - f;
+  for (size_t i = 0; i < f; i++) c[s0 + i] *= (float)(0.5 + 0.5 * std::cos(kPi * (double)(i + 1) / (double)f));
 }
 // Tail carry across a line's pieces: Process() returns exactly in.size() samples (the previous tails mixed in) and keeps the rest.
 struct FxTail {

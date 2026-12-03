@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
   // ST2_FX="cyborg 0.75 110" | "suboct" | "ghost [wet]" (2026-12-03): the per-voice post-effect, per sentence with the tail carried
   // into the next one, as the SAPI engine does (st2fx.h).
   st2fx::Fx fx; st2fx::FxTail tail;
-  if (const char* e = getenv("ST2_FX")) { char k[32] = {0}; double fa = 0, fb = 0; if (sscanf(e, "%31s %lf %lf", k, &fa, &fb) >= 1) fx = st2fx::Parse(k, fa, fb); }
+  if (const char* e = getenv("ST2_FX")) { char k[32] = {0}; double fa = 0, fb = 0, fc = 0; if (sscanf(e, "%31s %lf %lf %lf", k, &fa, &fb, &fc) >= 1) fx = st2fx::Parse(k, fa, fb, fc); }
   double syn = 0, first = -1;
   std::vector<std::string> sents = st2::SplitSentences(argv[5]);
   for (size_t si = 0; si < sents.size(); si++) {
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     if (first < 0) first = dt;
     if (getenv("ST2_PER_SENTENCE")) printf("  first audio %5.2fs (front %.2fs, hold %.2fs)  %3zu chars  %4.1fs audio  %s\n", dt, eng->LastFrontSec(), hold, s.size(), pcm.size() / (double)st2::kSampleRate, s.c_str());
     syn += dt;
-    if (fx.Any()) { pcm = tail.Process(fx, pcm, st2::kSampleRate); auto pause = tail.Process({}, std::vector<float>(st2::kSampleRate / 8, 0.f), st2::kSampleRate);
+    if (fx.Any()) { st2fx::Fx pf = fx; pf.shout = st2fx::EndsInBang(s); pcm = tail.Process(pf, pcm, st2::kSampleRate); auto pause = tail.Process({}, std::vector<float>(st2::kSampleRate / 8, 0.f), st2::kSampleRate);
       all.insert(all.end(), pcm.begin(), pcm.end()); all.insert(all.end(), pause.begin(), pause.end()); continue; }
     all.insert(all.end(), pcm.begin(), pcm.end());
     all.insert(all.end(), st2::kSampleRate / 8, 0.f);  // short pause between sentences

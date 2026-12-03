@@ -187,6 +187,15 @@ std::string Phonemize(const std::string& utf8Text, const std::string& voice, boo
         i = j - 1; continue;
       }
     }
+    // 2026-12-03 (owner in game: "10,000 years" was read "ten, zero zero zero"): a comma between digit groups ("10,000", "1,250,000")
+    // and a point between digits ("3.5") are part of the number, not punctuation: they stay in the chunk, so espeak reads "ten thousand",
+    // "three point five". Only a comma followed by exactly three digits counts as a thousands separator ("1, 2, 3" still splits).
+    auto dig = [&](size_t k) { return k < in.size() && in[k] >= U'0' && in[k] <= U'9'; };
+    if ((c == U',' || c == U'.') && i > 0 && dig(i - 1) && dig(i + 1) &&
+        (c == U'.' || (dig(i + 2) && dig(i + 3) && !dig(i + 4)))) {
+      if (c == U'.') chunk.push_back(c);  // the thousands comma is dropped: espeak reads "10000" as ten thousand
+      continue;
+    }
     if (kPunct.find(c) != std::u32string::npos) {
       flush();
       while (!res.empty() && res.back() == U' ') res.pop_back();
@@ -244,6 +253,12 @@ bool LoneShort(const std::string& s) {
   return std::any_of(s.begin(), s.end(), [](unsigned char ch) { return std::isalpha(ch); }) && SpokenBare(s);
 }
 
+static bool BareInterjectionsOnly(const std::string& s);
+// 2026-12-03 (owner: 'a sentence ending in "!" is not paused like a period ... it should keep shout style though. for example
+// "Hello! can you help?"'): a sentence is a piece of its own from 2 letters on (was 8), unless it is bare interjections only.
+// The v2 models were trained on short lines and every lone short sentence tested came out at a normal length (0.3-0.9 s);
+// the old v1 models take short ones through SynthesizeShort. So "Hello!" gets its own pause and the shout blend.
+static const int kJoinLetters = 2;
 std::vector<std::string> SplitSentences(const std::string& text) {
   std::vector<char32_t> t = Decode(text), cur;
   std::vector<std::string> out;
@@ -260,15 +275,16 @@ std::vector<std::string> SplitSentences(const std::string& text) {
     else if (cur.size() > 300 && (t[i] == U',' || t[i] == U';')) push();  // very long sentence: split at a comma
   }
   push();
-  // A sentence of fewer than kMinSentenceLetters letters is never synthesised alone: the model garbles a lone
-  // "Eh?" or "Huh?" into seconds of noise. It joins the sentence after it (the last one joins the one before).
-  // The addon cuts its pieces by this same rule (Text.Sentences), so each piece is one cache key.
+  // A sentence of fewer than kJoinLetters letters, or of bare interjections only ("Hmm.", "Eh?"), is never synthesised alone:
+  // it joins the sentence after it (the last one joins the one before). (Up to 2026-12-03 every sentence under 8 letters
+  // joined: the v1 models garbled a lone "Eh?" into seconds of noise.) The addon cuts its pieces by this same rule
+  // (Text.Sentences), so each piece is one cache key.
   auto letters = [](const std::string& s) { int n = 0; for (unsigned char c : s) n += std::isalnum(c) ? 1 : 0; return n; };
   std::vector<std::string> merged;
   std::string acc;
   for (auto& s : out) {
     acc = acc.empty() ? s : acc + " " + s;
-    if (letters(acc) >= kMinSentenceLetters) { merged.push_back(acc); acc.clear(); }
+    if (letters(acc) >= kJoinLetters && !BareInterjectionsOnly(acc)) { merged.push_back(acc); acc.clear(); }
   }
   if (!acc.empty()) { if (merged.empty()) merged.push_back(acc); else merged.back() += " " + acc; }
   return merged;

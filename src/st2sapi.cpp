@@ -33,6 +33,7 @@
 // leading silence from the first sentence (the start of a line); {pre} prefetch: synthesise the text's sentences in
 // the background into a cache and return at once with no audio. WoW renders a whole utterance before it plays any of
 // it, so a line's later pieces are only quick if their audio is already cached when WoW asks for them.
+// {nocomp} (2026-12-03): no compressor on this line (the addon's "Compress voices" setting off); the soft limiter stays.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <sapi.h>
@@ -173,6 +174,34 @@ static inline float SoftLimit(float x) {
   return x < 0 ? -y : y;
 }
 
+// 2026-12-03 (owner in game: 'the voices sound a little quiet in game and maybe need a bit of compression/limiting so they cut
+// through better'): every line goes through this before the soft limiter. RMS detector (10 ms), threshold -20 dBFS, ratio 2.5:1,
+// 6 dB soft knee, attack 5 ms / release 120 ms on the gain, +7 dB makeup: the voices (gains.txt: ~-16 dBFS active RMS) come out
+// ~4-5 dB louder and denser, the peaks held by SoftLimit. One per line (state carries across its chunks). ST2_COMP=0 turns it off.
+struct Compressor {
+  static constexpr double kThr = -20, kRatio = 2.5, kKnee = 6, kMakeup = 7;
+  double ms = 0, gDb = 0, aRms, aAtt, aRel;
+  bool on;
+  explicit Compressor(double sr) : aRms(1 - std::exp(-1 / (0.010 * sr))), aAtt(1 - std::exp(-1 / (0.005 * sr))),
+                                   aRel(1 - std::exp(-1 / (0.120 * sr))) { const char* e = getenv("ST2_COMP"); on = !(e && *e == '0'); }
+  void Run(std::vector<float>& x) {
+    if (!on) return;
+    for (auto& v : x) {
+      ms += aRms * ((double)v * v - ms);
+      const double lvl = 10 * std::log10(ms + 1e-12), over = lvl - kThr;
+      double gr = 0;
+      if (over >= kKnee / 2) gr = (1 / kRatio - 1) * over;
+      else if (over > -kKnee / 2) { const double o = over + kKnee / 2; gr = (1 / kRatio - 1) * o * o / (2 * kKnee); }
+      const double target = gr + kMakeup;
+      gDb += (target < gDb ? aAtt : aRel) * (target - gDb);
+      v = (float)(v * std::pow(10.0, gDb / 20));
+    }
+  }
+};
+
+// The voice's effect for one piece: knows whether the piece is a shout (ends in '!'), for effects that open up on shouts (aspect).
+static st2fx::Fx PieceFx(st2fx::Fx fx, const std::string& text) { fx.shout = st2fx::EndsInBang(text); return fx; }
+
 struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volume = 1.f; int silenceMs = 0; };
 
 // Synthesise-ahead: a detached worker renders pieces in order while Speak writes the finished ones, so a PC only
@@ -226,6 +255,7 @@ struct Pipeline {
   std::deque<std::vector<float>> done;
   std::deque<double> holdUntil;  // per chunk in done: steady-clock seconds before which it must not start (0 = none)
   bool finished = false, failed = false; std::atomic<bool> abort{false};
+  std::vector<float> endTail;  // an effect voice's tail after the line's last sentence (2026-12-03): direct playback plays it under the next line
 };
 
 // 2026-12-01: the rate the engine delivers: the caller's own when it asks for plain 16 bit mono PCM at 8-48 kHz (WoW asks for
@@ -239,6 +269,7 @@ static int OutRate(const GUID* id, const WAVEFORMATEX* t) {
 // The direct player still playing (st2play.h), process-wide: a new line or a {stop} request cuts it.
 static std::mutex g_directM;
 static std::weak_ptr<st2::DirectPlayer> g_directLast;
+static std::vector<std::weak_ptr<st2::DirectPlayer>> g_directTails;  // earlier lines still ringing out their effect tails (2026-12-03)
 
 class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
  public:
@@ -341,6 +372,8 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       if (f->pTextStart && Utf8(f->pTextStart, f->ulTextLen).find("{stop}") != std::string::npos) {
         std::lock_guard<std::mutex> lk(g_directM);
         if (auto old = g_directLast.lock()) { old->Stop(); Log("stop: direct playback cut"); }
+        for (auto& w : g_directTails) if (auto t = w.lock()) t->Stop();
+        g_directTails.clear();
         return S_OK;
       }
     // The model first, before parsing: also for the addon's silent "{sp:0}." preload ping, so it reloads an unloaded model.
@@ -350,7 +383,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     long rate = 0; USHORT vol = 100;
     site->GetRate(&rate); site->GetVolume(&vol);
     // Gather pieces: text fragments split into sentences, silences kept in place. The first "{sp:N}" sets the speaker.
-    std::vector<Piece> pieces; int speaker = 0; bool speakerSeen = false, prefetch = false, trimCode = false;
+    std::vector<Piece> pieces; int speaker = 0; bool speakerSeen = false, prefetch = false, trimCode = false, noComp = false;
     for (const SPVTEXTFRAG* f = frags; f; f = f->pNext) {
       float speed = (float)std::pow(3.0, std::max(-10L, std::min(10L, rate + f->State.RateAdj)) / 10.0);
       speed = std::max(0.5f, std::min(2.5f, speed));
@@ -367,6 +400,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         size_t c;
         if ((c = text.find("{pre}")) != std::string::npos) { prefetch = true; text.erase(c, 5); }
         if ((c = text.find("{trim}")) != std::string::npos) { trimCode = true; text.erase(c, 6); }
+        if ((c = text.find("{nocomp}")) != std::string::npos) { noComp = true; text.erase(c, 8); }
         // {u:N}: the addon's per-request counter (2026-12-01), so WoW never replays an identical request from its cache.
         if ((c = text.find("{u:")) != std::string::npos) { size_t e = text.find('}', c); if (e != std::string::npos) text.erase(c, e - c + 1); }
       }
@@ -452,7 +486,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         }
         if (have) {
           for (auto& v : cached) v *= p.volume;
-          push(fx.Any() ? tail.Process(fx, cached, st2::kSampleRate) : std::move(cached));
+          push(fx.Any() ? tail.Process(PieceFx(fx, p.text), cached, st2::kSampleRate) : std::move(cached));
           first = false;
           continue;
         }
@@ -466,9 +500,9 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
           return !pl->abort.load();
         }, &e, voice, trim, shorts[pi] != 0);
         if (!ok) { Log("Synthesize: " + e); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; break; }
-        if (fx.Any()) { push(tail.Process(fx, whole, st2::kSampleRate)); first = false; }
+        if (fx.Any()) { push(tail.Process(PieceFx(fx, p.text), whole, st2::kSampleRate)); first = false; }
       }
-      { auto t = tail.Flush(); if (!t.empty() && !pl->abort) { std::lock_guard<std::mutex> lk(pl->m); pl->done.push_back(std::move(t)); pl->holdUntil.push_back(0); pl->cv.notify_all(); } }
+      { auto t = tail.Flush(); if (!t.empty() && !pl->abort) { std::lock_guard<std::mutex> lk(pl->m); pl->endTail = std::move(t); } }
       // Nothing may leave this thread: an uncaught exception would close WoW. The line ends where it failed.
       } catch (const std::exception& ex) { Log(std::string("synthesis thread: ") + ex.what()); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; }
       catch (...) { Log("synthesis thread: unknown error"); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; }
@@ -489,7 +523,11 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     // silence of the same length. ST2_DIRECT=1/0 (environment) forces it on/off in any process; ST2_DIRECT_MUTE=1 plays zeros (tests).
     if (DirectWanted() && chars > 1) {  // not for the addon's silent "{sp:0}." preload ping
       std::lock_guard<std::mutex> lk(g_directM);
-      if (auto old = g_directLast.lock()) old->Stop();  // a new line cuts the one still playing
+      // A new line cuts the one still playing, unless only its effect tail is left: that rings out under this line (2026-12-03).
+      if (auto old = g_directLast.lock()) {
+        if (old->OnlyTailLeft((size_t)(st2::kSampleRate * 0.4))) g_directTails.push_back(old); else old->Stop();
+      }
+      g_directTails.erase(std::remove_if(g_directTails.begin(), g_directTails.end(), [](const std::weak_ptr<st2::DirectPlayer>& w) { return w.expired(); }), g_directTails.end());
       const char* mu = getenv("ST2_DIRECT_MUTE");
       dp = st2::DirectPlayer::Start(st2::kSampleRate, mu && *mu == '1');
       if (!dp->ok()) { static std::atomic<bool> told{false}; if (!told.exchange(true)) Log("direct playback unavailable (" + dp->err() + "): normal path"); dp.reset(); }
@@ -508,6 +546,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       return true;
     };
     double firstAudio = -1; size_t samples = 0; bool aborted = false;
+    Compressor comp(st2::kSampleRate); if (noComp) comp.on = false;
     auto logLine = [&]() {
       Log(Fmt("line %s sp:%d %zu chars: first speech %.2fs, done %.2fs for %.1fs audio%s%s", model_.c_str(), speaker, chars,
               firstAudio, Secs(tStart), samples / (double)st2::kSampleRate, aborted ? " (stopped early)" : "",
@@ -532,6 +571,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       // first speech, not a SAPI <silence> piece (all zeros; the addon starts each line with a 0 ms one)
       if (firstAudio < 0 && std::any_of(pcm.begin(), pcm.end(), [](float x) { return x != 0.f; })) firstAudio = Secs(tStart);
       samples += pcm.size();
+      comp.Run(pcm);
       if (dp) {
         std::vector<int16_t> d(pcm.size());
         for (size_t i = 0; i < pcm.size(); i++) d[i] = (int16_t)(SoftLimit(pcm[i]) * 32767.f);
@@ -545,9 +585,27 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       res.clear(); rs.Push(pcm.data(), pcm.size(), &res);
       if (!write(res)) { pl->abort = true; aborted = (site->GetActions() & SPVES_ABORT) != 0; if (aborted) logLine(); return S_OK; }
     }
+    // The effect tail after the last sentence (2026-12-03). Direct playback: the player plays it, but the caller's silent stream
+    // ends with the speech, so the next line starts on time and this tail rings under it. Normal path: it has to be in the stream,
+    // so it is cut to 0.5 s (a whole ghost tail held the next sentence back ~2 s).
+    std::vector<float> endTail; { std::lock_guard<std::mutex> lk(pl->m); endTail.swap(pl->endTail); }
+    comp.Run(endTail);
+    if (dp) {
+      dp->MarkMainEnd();
+      if (!endTail.empty()) {
+        std::vector<int16_t> d(endTail.size());
+        for (size_t i = 0; i < endTail.size(); i++) d[i] = (int16_t)(SoftLimit(endTail[i]) * 32767.f);
+        dp->Push(d.data(), d.size());
+      }
+    } else if (!endTail.empty()) {
+      st2fx::CapTail(endTail, (size_t)(st2::kSampleRate * 0.5));
+      res.clear(); rs.Push(endTail.data(), endTail.size(), &res);
+      if (!res.empty()) write(res);
+      samples += endTail.size();
+    }
     res.clear(); if (!dp) rs.Flush(&res);
     if (!res.empty()) write(res);
-    if (dp) dp->Finish();  // the player plays the rest on its own thread; the caller's silent stream runs as long
+    if (dp) dp->Finish();  // the player plays the rest on its own thread; the caller's silent stream runs as long as the speech
     logLine();
     return S_OK;
   }
@@ -590,8 +648,8 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     if (fopen_s(&f, (styleDir_ + "\\fx.txt").c_str(), "r") != 0 || !f) return;
     char line[160];
     while (fgets(line, sizeof line, f)) {
-      int sp; char kind[32] = {0}; double a = 0, b = 0;
-      if (line[0] != '#' && sscanf_s(line, "%d %31s %lf %lf", &sp, kind, (unsigned)sizeof kind, &a, &b) >= 2 && sp >= 0) fx_[sp] = st2fx::Parse(kind, a, b);
+      int sp; char kind[32] = {0}; double a = 0, b = 0, c3 = 0;
+      if (line[0] != '#' && sscanf_s(line, "%d %31s %lf %lf %lf", &sp, kind, (unsigned)sizeof kind, &a, &b, &c3) >= 2 && sp >= 0) fx_[sp] = st2fx::Parse(kind, a, b, c3);
     }
     fclose(f);
     Log(Fmt("fx: %zu speakers in %s\\fx.txt", fx_.size(), styleDir_.c_str()));

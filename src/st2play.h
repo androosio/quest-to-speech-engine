@@ -41,7 +41,16 @@ class DirectPlayer {
 
   void Push(const int16_t* x, size_t n) {
     std::lock_guard<std::mutex> lk(m_);
-    q_.insert(q_.end(), x, x + n); cv_.notify_all();
+    q_.insert(q_.end(), x, x + n); pushed_ += n; cv_.notify_all();
+  }
+  // 2026-12-03 (owner: 'just have it play over the new sentence'): what is pushed after MarkMainEnd() is the line's effect tail
+  // (reverb / echo). The caller's silent stream doesn't wait for it, so the next line starts on time; OnlyTailLeft() tells the next
+  // line to let this player ring out under it instead of cutting it. `slack` samples of speech still queued count as the tail
+  // too (WoW's clock and the device's drift a little).
+  void MarkMainEnd() { std::lock_guard<std::mutex> lk(m_); mainEnd_ = pushed_; }
+  bool OnlyTailLeft(size_t slack) {
+    std::lock_guard<std::mutex> lk(m_);
+    return mainEnd_ != (size_t)-1 && pushed_ > mainEnd_ && popped_ + slack >= mainEnd_ && !done_;
   }
   // No more audio: Wait() returns once the device has played everything.
   void Finish() { std::lock_guard<std::mutex> lk(m_); finished_ = true; cv_.notify_all(); }
@@ -110,6 +119,7 @@ class DirectPlayer {
           if (FAILED(rc->GetBuffer((UINT32)n, &p))) break;
           int16_t* d = (int16_t*)p;
           for (size_t i = 0; i < n; i++) { d[i] = mute_ ? 0 : q_.front(); q_.pop_front(); }
+          popped_ += n;
           rc->ReleaseBuffer((UINT32)n, 0);
           fin = finished_ && q_.empty();
         }
@@ -147,6 +157,7 @@ class DirectPlayer {
   int rate_; bool mute_;
   std::mutex m_; std::condition_variable cv_;
   std::deque<int16_t> q_;
+  size_t pushed_ = 0, popped_ = 0, mainEnd_ = (size_t)-1;
   bool finished_ = false, done_ = false; int state_ = 0; std::string err_;
   std::atomic<bool> abort_{false};
 };
