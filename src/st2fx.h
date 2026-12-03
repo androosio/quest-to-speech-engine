@@ -250,6 +250,27 @@ inline std::vector<float> Ghost(const std::vector<float>& in, double sr, double 
   return Finish(y, Peak(x), true);
 }
 
+// ---- halls (2026-12-03, demon_vrykul_fx.py): optional 'dark' (low shelf 160 Hz +3 dB, 2nd-order low pass 4.5 kHz), optional sub octave
+// (SubOctave on the darkened voice), then a noise-tail hall: rt60 s, tail low passed at lpHz, 15 ms pre-delay, mixed at 2 * wet of the
+// voice's RMS (earthen_fx._room / demon_vrykul_fx._hall). Levels calibrated on the game's word-offset decay.
+inline std::vector<double> RoomIr(double sr, double rt60, double lpHz, uint64_t seed) {
+  size_t n = (size_t)(rt60 * sr), p = (size_t)(0.015 * sr); std::vector<double> t(n); Rng r(seed);
+  for (size_t i = 0; i < n; i++) t[i] = r.N() * std::exp(-6.9 * (i / sr) / rt60);
+  Butter4LowPass(t, sr, lpHz);
+  double e = 0; for (double v : t) e += v * v;
+  std::vector<double> h(p + n, 0.0); for (size_t i = 0; i < n; i++) h[p + i] = t[i] / std::sqrt(e);
+  return h;
+}
+inline std::vector<float> Hall(const std::vector<float>& in, double sr, bool dark, bool sub, double rt60, double lpHz, double wet) {
+  std::vector<double> x(in.begin(), in.end()); if (x.empty()) return in;
+  std::vector<double> y = x;
+  if (dark) { LowShelf(sr, 160, 3, 0.7).Run(y); LowPass(sr, 4500, 0.70710678).Run(y); }
+  if (sub) { std::vector<float> f(y.begin(), y.end()); f = SubOctave(f, sr); y.assign(f.begin(), f.end()); }
+  auto w = Convolve(y, RoomIr(sr, rt60, lpHz, 7)); ScaleToRms(w, Rms(y));
+  AddInto(y, w, 2.0 * wet);
+  return Finish(y, Peak(x), true);
+}
+
 // ---- per-voice config and dispatch
 struct Fx { std::string kind; double a = 0, b = 0; bool Any() const { return !kind.empty(); } };
 inline Fx Parse(const std::string& kind, double a, double b) { Fx f; f.kind = kind; f.a = a; f.b = b; return f; }
@@ -258,6 +279,8 @@ inline std::vector<float> Apply(const Fx& fx, const std::vector<float>& x, doubl
   if (fx.kind == "suboct") {  // the low boost makes it ~2.2 LUFS louder than the dry voice (gains.txt is measured dry): trim 2 dB
     auto y = SubOctave(x, sr); for (auto& v : y) v *= 0.794f; return y; }
   if (fx.kind == "ghost") return Ghost(x, sr, fx.a > 0 ? fx.a : 0.5);
+  if (fx.kind == "demon") {  // owner's pick for dreadlord + fel brute: dark + sub octave + dark hall; ~3.4 LU louder than dry (gains are dry): trim
+    auto y = Hall(x, sr, true, true, 1.0, 3000, 0.10); for (auto& v : y) v *= 0.676f; return y; }
   return x;
 }
 // Tail carry across a line's pieces: Process() returns exactly in.size() samples (the previous tails mixed in) and keeps the rest.
