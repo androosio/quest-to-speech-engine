@@ -153,6 +153,8 @@
         <div class="faq__item"><h3>Does it speak other languages?</h3><p>No. The voice models were trained on English speech only, so QTS is for the English game client.</p></div>
         <div class="faq__item"><h3>What do the addon and the voices cost?</h3><p>Nothing. The addon and the engine are free software under the GPL-3.0; the voices are free for non-commercial use.</p></div>
         <div class="faq__item"><h3>How much memory do the voices take?</h3><p>Each voice in use takes about 200&nbsp;MB of memory and is unloaded after 15 idle minutes.</p></div>
+        <div class="faq__item"><h3>Why doesn't WoW's volume change the voices?</h3><p>The voice engine plays the voices itself, through the Windows default sound device, because WoW would play them at a lower quality. So WoW's master volume, its mute and its sound device setting don't affect them. Set how loud they are with the addon's Volume setting (or <code>/qts volume</code>) or with Windows. If you picked a headset only in WoW's settings, make it the Windows default device as well.</p></div>
+        <div class="faq__item"><h3>Can I stream or record the voices with OBS?</h3><p>Yes. The voices play from inside WoW, so OBS picks them up with the game's audio, whether you capture the game, WoW's application audio or your desktop audio.</p></div>
         <div class="faq__item"><h3>Does the voice engine work on Linux or Mac?</h3><p>Not yet. The voice engine is a Windows speech engine; Wine and Proton are untested.</p></div>
       </div>
       <p class="muted">Something else, a wrong voice or a name said wrong? <a class="link" href="https://github.com/androosio/quest-to-speech-engine/issues">Tell us on GitHub</a>.</p>

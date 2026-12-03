@@ -53,9 +53,9 @@ SetupAppTitle={#AppName}
 SetupWindowTitle={#AppName}
 WelcomeLabel1=Quest To Speech: StyleTTS2 voices
 #if Placeholder
-WelcomeLabel2=TEST BUILD: its models' source is a placeholder (installer\voices-source.json), so it can only install models from a voices folder beside it.%n%nThis installs the StyleTTS2 voice engine and {#VoiceCount} voices ({#GroupCount} accent-group models, {#DownloadSize}) as Windows voices that World of Warcraft speaks with, for the Quest To Speech addon.%n%nAll voices are synthesised by AI (StyleTTS2, Breeze TTS).
+WelcomeLabel2=TEST BUILD: its models' source is a placeholder (installer\voices-source.json), so it can only install models from a voices folder beside it.%n%nThis installs the StyleTTS2 voice engine and {#VoiceCount} voices ({#GroupCount} accent-group models, {#DownloadSize}) as Windows voices that World of Warcraft speaks with, for the Quest To Speech addon.%n%nAll voices are synthesised by AI (StyleTTS2, Breeze TTS). The voice models are derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only (licenses\LICENSE-BREEZE.txt in the install folder).
 #else
-WelcomeLabel2=This installs the StyleTTS2 voice engine and {#VoiceCount} voices ({#GroupCount} accent-group models, {#DownloadSize}, downloaded from Hugging Face) as Windows voices that World of Warcraft speaks with, for the Quest To Speech addon.%n%nIf they are installed already, only the models that changed are downloaded.%n%nAll voices are synthesised by AI (StyleTTS2, Breeze TTS).
+WelcomeLabel2=This installs the StyleTTS2 voice engine and {#VoiceCount} voices ({#GroupCount} accent-group models, {#DownloadSize}, downloaded from Hugging Face) as Windows voices that World of Warcraft speaks with, for the Quest To Speech addon.%n%nIf they are installed already, only the models that changed are downloaded.%n%nAll voices are synthesised by AI (StyleTTS2, Breeze TTS). The voice models are derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only (licenses\LICENSE-BREEZE.txt in the install folder).
 #endif
 FinishedHeadingLabel=Your quest givers have a voice
 FinishedLabel=Start World of Warcraft with the Quest To Speech addon.%n%nWoW looks for voices when it starts: restart it if it was running.
