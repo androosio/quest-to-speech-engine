@@ -218,10 +218,11 @@ inline std::vector<float> Cyborg(const std::vector<float>& in, double sr, double
 }
 
 // ---- sub octave (earthen_fx.earthen 'sub octave')
-inline std::vector<double> OctaveDown(const std::vector<double>& x, double sr) {
-  // librosa.effects.pitch_shift(n_steps=-12): phase-vocoder time stretch at rate 2 (n_fft 2048, hop 512), then resample x2 back to
-  // the input length. The x2 resample is linear interpolation: the 600 Hz lowpass after it removes the images.
-  const int N = 2048, H = 512; const double rate = 2.0;
+// PitchDownPv (2026-12-04, generalised from OctaveDown for the abomination): librosa.effects.pitch_shift down by 12 log2(rate)
+// semitones: phase-vocoder time stretch at `rate` (n_fft 2048, hop 512), then resample back to the input length (linear
+// interpolation). lpHz > 0: a 4th-order low pass after (the octave sub's 600 Hz removes the resampling images).
+inline std::vector<double> PitchDownPv(const std::vector<double>& x, double sr, double rate, double lpHz) {
+  const int N = 2048, H = 512;
   std::vector<double> w(N); for (int i = 0; i < N; i++) w[i] = 0.5 - 0.5 * std::cos(2 * kPi * i / N);
   std::vector<double> xp(N / 2, 0.0); xp.insert(xp.end(), x.begin(), x.end()); xp.resize(xp.size() + N, 0.0);
   size_t nfr = (xp.size() - N) / H + 1; std::vector<std::vector<cpx>> S(nfr, std::vector<cpx>(N / 2 + 1));
@@ -253,9 +254,10 @@ inline std::vector<double> OctaveDown(const std::vector<double>& x, double sr) {
     double va = a < st.size() ? st[a] : 0, vb = a + 1 < st.size() ? st[a + 1] : 0;
     out[i] = (1 - al) * va + al * vb;
   }
-  Butter4LowPass(out, sr, 600);
+  if (lpHz > 0) Butter4LowPass(out, sr, lpHz);
   return out;
 }
+inline std::vector<double> OctaveDown(const std::vector<double>& x, double sr) { return PitchDownPv(x, sr, 2.0, 600); }
 inline std::vector<float> SubOctave(const std::vector<float>& in, double sr) {
   std::vector<double> x(in.begin(), in.end()); if (x.empty()) return in;
   std::vector<double> y = x; LowShelf(sr, 160, 7, 0.7).Run(y);
@@ -386,6 +388,23 @@ inline std::vector<float> Aspect(const std::vector<float>& in, double sr, double
   return Finish(y, Peak(x), true);
 }
 
+// ---- abomination (2026-12-04, owner: 'abomination might need an effect. it should have a suboctave and sound even deeper than it does')
+// abom [semis] [sub]: the whole voice pitched down `semis` semitones (phase vocoder; formants drop too, so it sounds bigger), then the
+// sub octave treatment (low shelf 160 Hz +7 dB, soft saturation, octave-down layer at `sub` of the voice's RMS; suboct uses 0.45).
+// orig (owner on F: 'some of the original voice should be present for clarity'): the unlowered voice mixed back in at that share of
+// the lowered one's RMS. Config: abom [semis] [sub] [orig].
+inline std::vector<float> Abom(const std::vector<float>& in, double sr, double semis, double sub, double orig = 0) {
+  std::vector<double> x(in.begin(), in.end()); if (x.empty()) return in;
+  std::vector<double> v = semis > 0.05 ? PitchDownPv(x, sr, std::pow(2.0, semis / 12), 0) : x;
+  ScaleToRms(v, Rms(x));
+  std::vector<double> y = v; LowShelf(sr, 160, 7, 0.7).Run(y);
+  double p = Peak(y) + 1e-9, drive = 1.6;
+  for (auto& q : y) q = std::tanh(drive * q / p) / std::tanh(drive) * p;
+  if (sub > 0) { auto o = OctaveDown(v, sr); ScaleToRms(o, Rms(v)); AddInto(y, o, sub); }
+  if (orig > 0) { std::vector<double> c = x; ScaleToRms(c, Rms(y)); AddInto(y, c, orig); }
+  return Finish(y, Peak(x), false);
+}
+
 // ---- per-voice config and dispatch
 struct Fx { std::string kind; double a = 0, b = 0, c = 0; bool shout = false; bool Any() const { return !kind.empty(); } };  // shout: this piece ends in '!'
 inline bool EndsInBang(const std::string& t) {  // the sentence's last mark, past closing quotes, asterisks, brackets and spaces
@@ -409,6 +428,8 @@ inline std::vector<float> Apply(const Fx& fx, const std::vector<float>& x, doubl
     auto r = GhostRev(xd, sr, fx.a > 0 ? fx.a : 1.0); std::vector<float> rf(r.size()); for (size_t i = 0; i < r.size(); i++) rf[i] = (float)r[i];
     auto y = Hall(rf, sr, true, true, 1.0, 3000, fx.b > 0 ? fx.b : 0.20); for (auto& v : y) v *= 0.676f; return y; }
   if (fx.kind == "bighall") { auto y = Hall(x, sr, false, true, 1.6, 6000, 0.13); for (auto& v : y) v *= 0.695f; return y; }
+  // abom trim 1.0: the abomination's pick 'abom 4 0.7 0.6' measured -2.1 LU vs dry at 0.794 (st2say, 3 lines), so ~0 LU at 1.0
+  if (fx.kind == "abom") { auto y = Abom(x, sr, fx.a, fx.b > 0 ? fx.b : 0.45, fx.c); return y; }
   if (fx.kind == "aspect" || fx.kind == "aspectflat") {
     auto y = Aspect(x, sr, fx.a > 0 ? fx.a : 0.08, fx.b, fx.shout, fx.kind == "aspect", fx.c); const float t = AspectTrim(fx); for (auto& v : y) v *= t; return y; }
   if (fx.kind == "dragon") {  // dragon [rev] [colour]: colour 0 = 1 (the first pick); "none" is any value up to 0.02
