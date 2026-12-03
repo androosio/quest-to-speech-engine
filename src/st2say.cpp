@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include "st2core.h"
+#include "st2fx.h"
 
 static void WriteWav(const std::string& path, const std::vector<float>& pcm) {
   std::ofstream f(path, std::ios::binary);
@@ -103,6 +104,10 @@ int main(int argc, char** argv) {
   if (!st2::LoadStyle(argv[3], &style, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   // ST2_SHORT=<N>_short.bin (2026-11-30): as the SAPI engine, a lone short sentence on an Interj model gets this style.
   if (getenv("ST2_SHORT") && !st2::LoadStyle(getenv("ST2_SHORT"), &shortSt, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  // ST2_FX="cyborg 0.75 110" | "suboct" | "ghost [wet]" (2026-12-03): the per-voice post-effect, per sentence with the tail carried
+  // into the next one, as the SAPI engine does (st2fx.h).
+  st2fx::Fx fx; st2fx::FxTail tail;
+  if (const char* e = getenv("ST2_FX")) { char k[32] = {0}; double fa = 0, fb = 0; if (sscanf(e, "%31s %lf %lf", k, &fa, &fb) >= 1) fx = st2fx::Parse(k, fa, fb); }
   double syn = 0, first = -1;
   std::vector<std::string> sents = st2::SplitSentences(argv[5]);
   for (size_t si = 0; si < sents.size(); si++) {
@@ -119,9 +124,12 @@ int main(int argc, char** argv) {
     if (first < 0) first = dt;
     if (getenv("ST2_PER_SENTENCE")) printf("  first audio %5.2fs (front %.2fs, hold %.2fs)  %3zu chars  %4.1fs audio  %s\n", dt, eng->LastFrontSec(), hold, s.size(), pcm.size() / (double)st2::kSampleRate, s.c_str());
     syn += dt;
+    if (fx.Any()) { pcm = tail.Process(fx, pcm, st2::kSampleRate); auto pause = tail.Process({}, std::vector<float>(st2::kSampleRate / 8, 0.f), st2::kSampleRate);
+      all.insert(all.end(), pcm.begin(), pcm.end()); all.insert(all.end(), pause.begin(), pause.end()); continue; }
     all.insert(all.end(), pcm.begin(), pcm.end());
     all.insert(all.end(), st2::kSampleRate / 8, 0.f);  // short pause between sentences
   }
+  if (fx.Any()) { auto t = tail.Flush(); all.insert(all.end(), t.begin(), t.end()); }
   WriteWav(argv[4], all);
   if (getenv("ST2_PROFILE")) printf("profile %s\n", eng->EndProfiling().c_str());
   double audio = all.size() / (double)st2::kSampleRate;

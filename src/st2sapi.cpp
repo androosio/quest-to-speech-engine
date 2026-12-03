@@ -9,6 +9,9 @@
 //              lone short sentence on a short-line-trained model, 2026-11-30), float32[256] each, and optional
 //              gains.txt: "<speaker> <dB>" per line, each speaker's gain to a common loudness (measured offline; a
 //              speaker not listed gets 0 dB). Output goes through a soft limiter, so a gain never clips.
+//              fx.txt (2026-12-03, optional): "<speaker> <effect> [a] [b]" per line, a post-effect on that voice (st2fx.h):
+//              cyborg [amount] [f0] (mechagnome), suboct (earthen), ghost [wet] (ethereal). Such a voice is synthesised a whole
+//              sentence at a time (no streaming within the sentence); reverb / echo tails run on into the next piece.
 //   DataDir    folder holding libespeak-ng.dll and espeak-ng-data\ (the engine DLL's folder by default)
 //   Threads    onnxruntime threads (DWORD; 0 or absent = physical cores - 2, clamped to 2..8: leaves cores for WoW)
 //   EspeakVoice espeak-ng voice for the phonemes (default en-us; en-029 for trolls, as the model was trained)
@@ -56,6 +59,7 @@
 #include "st2core.h"
 #include "st2resample.h"
 #include "st2play.h"
+#include "st2fx.h"
 
 // {6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}
 static const CLSID CLSID_St2Engine = {0x6b0e7e21, 0x5c3f, 0x4d8a, {0x9f, 0x0b, 0x2a, 0x4c, 0x1e, 0x9d, 0x7b, 0x31}};
@@ -247,7 +251,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::string data = TokenString(tok, L"DataDir", dir), model = TokenString(tok, L"ModelPath", dir + "\\model.onnx");
     styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
     voice_ = TokenString(tok, L"EspeakVoice", "en-us");
-    LoadGains();
+    LoadGains(); LoadFx();
     streaming_ = TokenDword(tok, L"Streaming", 1) != 0;  // 2026-12-01: default on: a model streams when its .front/.gen pair is installed
     direct_ = TokenDword(tok, L"DirectPlayback", 1) != 0;  // default ON (owner 2026-12-01); 0 = through SAPI/WoW
     shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
@@ -352,6 +356,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     // The speaker's loudness gain (gains.txt) rides on each piece's volume: cached audio is stored without it.
     const float gain = GainFor(speaker);
     for (auto& p : pieces) p.volume *= gain;
+    const st2fx::Fx fx = FxFor(speaker);  // 2026-12-03 per-voice post-effect (fx.txt)
 
     // 2026-11-30: a lone short sentence on a short-line-trained model gets the speaker's short style (<N>_short.bin).
     auto useShort = [&](const Piece& p) { return !shortSt.empty() && engine->Interj() && st2::LoneShort(p.text); };
@@ -392,8 +397,9 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     size_t chars = 0; for (auto& p : pieces) chars += p.text.size();
     auto pl = std::make_shared<Pipeline>();
     std::string voice = voice_;
-    std::thread([pl, pieces, engine, voice, keys, styles, shorts, trimCode]() {
+    std::thread([pl, pieces, engine, voice, keys, styles, shorts, trimCode, fx]() {
       bool first = true;
+      st2fx::FxTail tail;  // an effect voice's reverb / echo tail, mixed into the next piece
       for (size_t pi = 0; pi < pieces.size(); pi++) {
         const auto& p = pieces[pi];
         if (pl->abort) break;
@@ -401,7 +407,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         auto push = [&pl](std::vector<float>&& pcm, double holdUntil = 0) {
           std::lock_guard<std::mutex> lk(pl->m); pl->done.push_back(std::move(pcm)); pl->holdUntil.push_back(holdUntil); pl->cv.notify_all();
         };
-        if (p.silenceMs) { push(std::vector<float>((size_t)st2::kSampleRate * p.silenceMs / 1000, 0.f)); continue; }
+        if (p.silenceMs) { push(tail.Process({}, std::vector<float>((size_t)st2::kSampleRate * p.silenceMs / 1000, 0.f), st2::kSampleRate)); continue; }
         bool trim = first && trimCode;  // {trim}: the line's first sentence; its leading silence is pure waiting
         // Prefetched? Take it, wait for it if it is being made, or take a queued job over.
         std::vector<float> cached; bool have = false;
@@ -415,19 +421,23 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         }
         if (have) {
           for (auto& v : cached) v *= p.volume;
-          push(std::move(cached));
+          push(fx.Any() ? tail.Process(fx, cached, st2::kSampleRate) : std::move(cached));
           first = false;
           continue;
         }
+        std::vector<float> whole;  // effect voices: the whole sentence first, then the effect
         bool ok = engine->Synthesize(p.text, styles[pi], p.speed, [&](const float* x, size_t n, double hold) {
           std::vector<float> c(x, x + n);
           for (auto& v : c) v *= p.volume;
+          if (fx.Any()) { whole.insert(whole.end(), c.begin(), c.end()); return !pl->abort.load(); }
           push(std::move(c), hold > 0 && first ? NowSec() + hold : 0);
           first = false;
           return !pl->abort.load();
         }, &e, voice, trim, shorts[pi] != 0);
         if (!ok) { Log("Synthesize: " + e); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; break; }
+        if (fx.Any()) { push(tail.Process(fx, whole, st2::kSampleRate)); first = false; }
       }
+      { auto t = tail.Flush(); if (!t.empty() && !pl->abort) { std::lock_guard<std::mutex> lk(pl->m); pl->done.push_back(std::move(t)); pl->holdUntil.push_back(0); pl->cv.notify_all(); } }
       { std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live--; g_pre.cv.notify_all(); }
       std::lock_guard<std::mutex> lk(pl->m); pl->finished = true; pl->cv.notify_all();
     }).detach();
@@ -536,6 +546,20 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     fclose(f);
     Log(Fmt("gains: %zu speakers in %s\\gains.txt", gains_.size(), styleDir_.c_str()));
   }
+  // fx.txt in the style folder (2026-12-03): "<speaker> <effect> [a] [b]" per line ('#' starts a comment), see st2fx.h.
+  void LoadFx() {
+    fx_.clear();
+    FILE* f = nullptr;
+    if (fopen_s(&f, (styleDir_ + "\\fx.txt").c_str(), "r") != 0 || !f) return;
+    char line[160];
+    while (fgets(line, sizeof line, f)) {
+      int sp; char kind[32] = {0}; double a = 0, b = 0;
+      if (line[0] != '#' && sscanf_s(line, "%d %31s %lf %lf", &sp, kind, (unsigned)sizeof kind, &a, &b) >= 2 && sp >= 0) fx_[sp] = st2fx::Parse(kind, a, b);
+    }
+    fclose(f);
+    Log(Fmt("fx: %zu speakers in %s\\fx.txt", fx_.size(), styleDir_.c_str()));
+  }
+  st2fx::Fx FxFor(int speaker) const { auto it = fx_.find(speaker); return it == fx_.end() ? st2fx::Fx{} : it->second; }
   float GainFor(int speaker) const { auto it = gains_.find(speaker); return it == gains_.end() ? 1.f : it->second; }
   bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::vector<float>* shortSt, std::string* err) {
     std::string base = styleDir_ + "\\" + std::to_string(speaker);
@@ -552,6 +576,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   ISpObjectToken* token_ = nullptr;
   std::string modelPath_, styleDir_, voice_ = "en-us", model_, loadNote_;
   std::map<int, float> gains_;  // speaker -> linear gain (gains.txt)
+  std::map<int, st2fx::Fx> fx_;  // speaker -> post-effect (fx.txt)
   int threads_ = 0;
   bool streaming_ = false;
   bool direct_ = false;  // token DirectPlayback
