@@ -29,6 +29,9 @@ so it needs no PowerShell and also installs under Wine. Keep the two in step (th
 param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
       [switch]$Register, [switch]$Unregister, [string]$App = 'C:\Program Files\StyleTTS2 Voices', [string]$LogFile)
 $ErrorActionPreference = 'Stop'
+# Started from a PowerShell 7 window, Windows PowerShell inherits its module path, loads the wrong security module and
+# has no Cert: drive: its own modules only.
+if ($PSVersionTable.PSVersion.Major -le 5) { $env:PSModulePath = "$PSHOME\Modules;$env:ProgramFiles\WindowsPowerShell\Modules" }
 # Run by the setup (-LogFile): the error goes in the log and the exit code is 1; run by hand, errors show as usual.
 if ($LogFile) { Start-Transcript -Path $LogFile -Force | Out-Null }
 trap { if ($LogFile) { Write-Host "ERROR: $_"; Stop-Transcript | Out-Null; exit 1 } else { break } }
@@ -87,8 +90,9 @@ function Remove-OurCertificates {
         }
     }
 }
-# A release build is signed with the kept release certificate, whose public part ships beside it as engine.cer
-# (tools/Sign-Release.ps1): the install trusts that one instead of making its own.
+# A release build is signed with a certificate made for that build only, its private key deleted in the build
+# (tools/Sign-Release.ps1: there is no kept signing key). Its public part ships beside it as engine.cer: the install
+# trusts that one instead of making its own.
 function Remove-ReleaseCertificate {
     $cer = Join-Path $App 'engine.cer'
     if (-not (Test-Path $cer)) { return }
@@ -109,7 +113,7 @@ if ($Remove -or $Unregister) {
 if (-not (Test-Path (Join-Path $Src 'st2sapi.dll'))) { throw "no build at $Src" }
 $releaseCer = Join-Path $Src 'engine.cer'
 if ($Register) {
-    # The setup has put the files in place: a setup only ever installs a release, signed with the kept certificate.
+    # The setup has put the files in place: a setup only ever installs a release, signed with its build's certificate.
     if (-not (Test-Path $releaseCer)) { throw "no engine.cer in ${App}: -Register is for a release (signed) install" }
 } else {
     New-Item -ItemType Directory -Force $App | Out-Null

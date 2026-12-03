@@ -73,6 +73,11 @@ Type: filesandordirs; Name: "{app}\downloads"
 Type: files; Name: "{app}\voices-installed.txt"
 ; (register.log: written by older setups.)
 Type: files; Name: "{app}\register.log"
+; The engine's own files, in the profile of whoever uninstalls: its caches of the models' optimised graphs (~200 MB a
+; model, and one more for every model update: gigabytes) and its log.
+Type: files; Name: "{localappdata}\StyleTTS2 Voices\*.ort"
+Type: files; Name: "{localappdata}\StyleTTS2 Voices\st2sapi.log"
+Type: dirifempty; Name: "{localappdata}\StyleTTS2 Voices"
 
 
 [Code]
@@ -101,6 +106,8 @@ var
   VoicesInstalled: Boolean;  { models or voices in the install folder when the setup started }
   Scanned: Boolean;
   ModePage: TInputOptionWizardPage;
+  Uninstalling: Boolean;  { the uninstaller was started from the mode page: the setup closes without asking }
+  UninstallChoice: Integer;  { the mode page's Uninstall choice; -1 when there is no uninstaller }
   RemoveOldBox: TNewCheckBox;
   StatusMemo: TNewMemo;
   SourceLabel: TNewStaticText;  { on the installing page: where the model being installed comes from }
@@ -430,15 +437,64 @@ begin
   RemoveOldBox.Enabled := ModePage.Values[0];
 end;
 
+{ The installed setup's uninstaller (unins000.exe in the install folder), as Windows' list of installed apps has it;
+  '' when there is none (voices installed by install.ps1 alone). }
+function UninstallerPath: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1',
+                         'UninstallString', Result) then
+    Result := RemoveQuotes(Result);
+  if (Result <> '') and not FileExists(Result) then Result := '';
+end;
+
+{ The mode page's last choice (there only when there is an uninstaller). }
+function WantsUninstall: Boolean;
+begin
+  Result := (UninstallChoice >= 0) and ModePage.Values[UninstallChoice];
+end;
+
+{ Starts the uninstaller (it asks before it removes anything, and has WoW closed first) and closes this setup. }
+procedure StartUninstaller;
+var
+  Code: Integer;
+begin
+  if not Exec(UninstallerPath, '', '', SW_SHOW, ewNoWait, Code) then begin
+    SuppressibleMsgBox('Could not start the uninstaller (' + SysErrorMessage(Code) + '). Uninstall "{#AppName}" from ' +
+                       'Windows'' Settings, Apps instead.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  Uninstalling := True;
+  WizardForm.Close;
+end;
+
+procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
+begin
+  if Uninstalling then Confirm := False;
+end;
+
 procedure CreateModePage;
 begin
-  ModePage := CreateInputOptionPage(wpWelcome, 'Voices installed already',
-    'Update them, or install them all again?',
-    'StyleTTS2 voices are installed on this PC already. The list below compares them with this setup''s.',
-    True, False);
-  ModePage.Add('Update: download only the models that changed or are new (recommended)');
-  ModePage.Add('Full reinstall: remove every installed voice, then download all the models again');
-  ModePage.CheckListBox.Height := ScaleY(50);
+  { Voices installed and voices in this setup: update, full reinstall, uninstall. Otherwise (an engine-only setup, or
+    an install without voices) the page is there only to offer the uninstaller: install, uninstall. }
+  if CanChoose then begin
+    ModePage := CreateInputOptionPage(wpWelcome, 'Voices installed already',
+      'Update them, install them all again, or uninstall them?',
+      'StyleTTS2 voices are installed on this PC already. The list below compares them with this setup''s.',
+      True, False);
+    ModePage.Add('Update: download only the models that changed or are new (recommended)');
+    ModePage.Add('Full reinstall: remove every installed voice, then download all the models again');
+  end else begin
+    ModePage := CreateInputOptionPage(wpWelcome, 'Installed already',
+      'Install or update the voices, or uninstall?',
+      'The StyleTTS2 voice engine is installed on this PC already.',
+      True, False);
+    ModePage.Add('Install / update voices (recommended)');
+  end;
+  UninstallChoice := -1;
+  if UninstallerPath <> '' then
+    UninstallChoice := ModePage.Add('Uninstall: remove the voices and their engine from this PC');
+  ModePage.CheckListBox.Height := ScaleY(28 + 22 * (ModePage.CheckListBox.Items.Count - 1));
   ModePage.CheckListBox.OnClickCheck := @ModeChanged;
   RemoveOldBox := TNewCheckBox.Create(ModePage);
   RemoveOldBox.Parent := ModePage.Surface;
@@ -457,8 +513,8 @@ begin
   StatusMemo.ScrollBars := ssVertical;
   { /MODE=full and /KEEPOLD=1 for a silent install; an update that removes what it does not have otherwise (but a
     placeholder build, with only the models beside it, keeps them). }
-  ModePage.Values[1] := CompareText(ExpandConstant('{param:Mode|update}'), 'full') = 0;
-  ModePage.Values[0] := not ModePage.Values[1];
+  if CanChoose then ModePage.Values[1] := CompareText(ExpandConstant('{param:Mode|update}'), 'full') = 0;
+  ModePage.Values[0] := not (CanChoose and ModePage.Values[1]);
   RemoveOldBox.Checked := (ExpandConstant('{param:KeepOld|0}') <> '1') and ({#Placeholder} = 0);
   ModeChanged(nil);
 end;
@@ -496,7 +552,7 @@ end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := (PageID = ModePage.ID) and not CanChoose;
+  Result := (PageID = ModePage.ID) and not CanChoose and (UninstallChoice < 0);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -504,7 +560,11 @@ var
   Count, FullCount: Integer;
   Bytes, FullBytes: Int64;
 begin
-  if CurPageID = ModePage.ID then begin
+  if (CurPageID = ModePage.ID) and not CanChoose then begin
+    RemoveOldBox.Visible := False;
+    if VoicesInstalled then StatusMemo.Text := 'This setup holds no voices of its own: the installed voices are kept as they are.'
+    else StatusMemo.Text := 'No voices are installed.';
+  end else if CurPageID = ModePage.ID then begin
     Scan(False);
     CountDownloads(False, Count, Bytes);
     CountDownloads(True, FullCount, FullBytes);
@@ -553,6 +613,10 @@ function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
   if CurPageID = wpWelcome then Scan(True)
+  else if (CurPageID = ModePage.ID) and WantsUninstall then begin
+    StartUninstaller;
+    Result := False;
+  end
   else if CurPageID = wpReady then Result := EngineFree;
 end;
 
@@ -928,8 +992,9 @@ begin
   CertCloseStore(Store, 0);
 end;
 
-{ WoW only loads signed voice engines: the PC trusts the release certificate, engine.cer (Trusted Root and Trusted
-  Publishers). The DLLs' signatures were checked against it when the setup was built (tools\Build-Installer.ps1). }
+{ WoW only loads signed voice engines: the PC trusts this release's certificate, engine.cer (Trusted Root and Trusted
+  Publishers). It was made for this build only and its private key deleted in the build (tools\Sign-Release.ps1), so
+  nothing else can ever be signed with it. }
 function TrustEngineCertificate: Boolean;
 var
   Cert: Cardinal;
@@ -1074,8 +1139,12 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   I: Integer;
 begin
-  if CurStep = ssInstall then
-    InstallModels
+  if CurStep = ssInstall then begin
+    { Every release has its own certificate: the installed engine's is no longer trusted, before its engine.cer is
+      replaced by this build's (which RegisterVoices then trusts). }
+    UntrustEngineCertificate;
+    InstallModels;
+  end
   else if CurStep = ssPostInstall then begin
     SourceLabel.Caption := '';
     for I := 0 to GetArrayLength(VoiceFiles) - 1 do

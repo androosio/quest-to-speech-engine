@@ -62,7 +62,7 @@ function Quote([string]$text) { '"' + $text.Replace('{', '{{').Replace('"', '""'
 # A model's name from its file: 'tauren_shared.front.onnx' -> 'tauren_shared'.
 function Get-ModelName([string]$file) { $file -replace '(\.front|\.gen)?\.onnx$', '' }
 
-# 1. The engine: the release package, signed with the kept certificate (whose public part, engine.cer, is in it).
+# 1. The engine: the release package, signed with its build's certificate (whose public part, engine.cer, is in it).
 $iscc = if ($NoCompile) { $null } else { Find-Iscc }
 foreach ($f in 'st2sapi.dll', 'libespeak-ng.dll', 'st2_onnxruntime.dll', 'espeak-ng-data') {
     if (-not (Test-Path (Join-Path $Engine $f))) {

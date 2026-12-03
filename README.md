@@ -10,8 +10,8 @@ speaker picked by a `{sp:N}` code at the start of the text.
 - `src/st2sapi.cpp`: the COM/SAPI engine (`ISpTTSEngine`), prefetch cache, timing log.
 - `src/st2say.cpp`: test CLI (no SAPI).
 - `install.ps1`: installer: copies the build, signs the DLLs (WoW only loads signed engines) or, for a release, trusts
-  its certificate (`engine.cer`), and registers the voices. `-Register` / `-Unregister`: the same without copying,
-  for the setup.
+  its certificate (`engine.cer`; see Signing), and registers the voices. `-Register` / `-Unregister`: the same without
+  copying, for the setup.
 - `installer/`: the Inno Setup setup (`QuestToSpeechVoices-Setup.exe`): engine + voices, models from Hugging Face.
 - `build.cmd`: the MSVC build (`build.sh` runs it from WSL); `tools/`: release signing, setup build, `voices-info.py`.
 - `LICENSING.md`: licences and what a release must include (the engine is GPL-3.0 because of espeak-ng).
@@ -61,17 +61,31 @@ cuts the end-of-sentence pop in the final punctuation token, as `render_ckpt.py`
 ## Releases
 
 `.github/workflows/release.yml` builds the engine on GitHub's Windows runner (onnxruntime and espeak-ng downloads pinned
-by SHA-256), runs an espeak smoke test with `st2say.exe` (not shipped), signs the DLLs with the kept release certificate
-(`tools/Sign-Release.ps1`, timestamped) and publishes `QuestToSpeechEngine.zip` (engine, espeak-ng-data, `engine.cer`,
-`install.ps1`, licences; no voices):
+by SHA-256), runs an espeak smoke test with `st2say.exe` (not shipped), signs the DLLs with a certificate made for that
+build (`tools/Sign-Release.ps1`, timestamped; see Signing) and publishes `QuestToSpeechEngine.zip` (engine,
+espeak-ng-data, `engine.cer`, `install.ps1`, licences; no voices):
 
 - push a tag `v<major>.<minor>.<patch>`: a GitHub release;
 - Actions tab, Run workflow: the pre-release "Test build" (tag `test-build`), replaced on each run.
 
-It needs the repository secrets `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD`: `tools/new-signing-cert.sh --set-secrets`
-makes the certificate once (kept in `~/.local/share/quest-to-speech-engine-signing`, outside the repository: back it up)
-and stores them. The workflow then builds and signs the setup from the packaged engine (next section) and publishes it
-beside the zip.
+It needs no secrets. The workflow then builds the setup from the packaged engine (The setup, below) and publishes it
+beside the zip. Everything the build takes in is pinned: the GitHub actions by commit, onnxruntime, espeak-ng and Inno
+Setup by SHA-256 (`tools/Get-Pinned.ps1`); to update one, change its version and its commit or hash together.
+
+## Signing
+
+WoW only loads a voice engine whose signature Windows trusts, and the same for the DLLs it loads. There is no kept
+signing key (2026-12-03): a key every install trusted could, if it leaked, sign anything for every player's PC.
+
+- **A release.** The workflow makes a self-signed code-signing certificate for that build only ("Quest To Speech
+  StyleTTS2 Engine (build <version>)"), signs the DLLs with it and deletes its private key in the same step
+  (`tools/Sign-Release.ps1`). Its public part ships as `engine.cer`; the setup has the PC trust it (Trusted Root and
+  Trusted Publishers), with no PowerShell, on Windows and under Wine alike. An update untrusts the previous release's
+  certificate; uninstalling removes it.
+- **A dev build** (`install.ps1`, no `engine.cer`): a certificate made on the PC, its private key deleted straight
+  after signing.
+- The setup itself is unsigned, so Windows shows "Windows protected your PC" when it is run. Only a certificate from a
+  public authority changes that (and only once Windows has seen enough downloads).
 
 To install a release by hand: unzip, add the voice packs (`styles\<model>\`, `models\`), then run `install.ps1` from
 an admin PowerShell. Or run the setup.
@@ -82,12 +96,12 @@ an admin PowerShell. Or run the setup.
 package, each voice's small files (style `.bin` files, `model.txt`, `espeak.txt`), and the accent-group models, which it
 downloads from Hugging Face (each checked by SHA-256, from the commit the setup was built at; every URL is listed on the
 Ready page) or takes from a `voices\` folder beside it. Then it does what `install.ps1 -Register` does, in its own code, with no
-PowerShell (so it also runs under Wine): trust `engine.cer` (crypt32), register the engine and one voice per
+PowerShell (so it also runs under Wine): trust `engine.cer` (crypt32; see Signing), register the engine and one voice per
 `styles\<voice>`; command line `/MAXMODELS=n /IDLEMINUTES=n`, default auto and 15.
 
 Voices installed already (by a setup or install.ps1): it lists each group as new, changed or unchanged and offers
-**Update** (download only the models that differ; optionally remove installed voices it does not have) or **Full
-reinstall**. `voices-installed.txt` (SHA-256 and size of each installed file, written as it installs) makes that check
+**Update** (download only the models that differ; optionally remove installed voices it does not have), **Full
+reinstall** or **Uninstall** (starts the installed uninstaller, the one in Windows' Settings, Apps, and closes). `voices-installed.txt` (SHA-256 and size of each installed file, written as it installs) makes that check
 instant; without it the models are hashed once. Models are downloaded into `downloads\` first, so a cancelled setup
 changes nothing and the next run reuses them. Silent: `/SILENT /MODE=update|full /KEEPOLD=1`.
 
@@ -109,4 +123,4 @@ true`, so the build only warns. When the StyleTTS2 models are published: upload 
 
 `-Local` takes the small files from that folder and copies the models Hugging Face lacks into `voices\` beside the
 setup (with the placeholder: all of them; keep the folder with the setup). `-Unsigned` builds from a dev engine to test
-the build only (install.ps1 refuses to register it); `-NoCompile` stops before ISCC.
+the build only (the setup refuses to register it); `-NoCompile` stops before ISCC.
