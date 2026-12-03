@@ -10,9 +10,12 @@
 // first in.size() samples and mixes the rest into what follows (FxTail). Output peak = input peak (clamped to 0.95).
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -20,39 +23,59 @@ namespace st2fx {
 using cpx = std::complex<double>;
 constexpr double kPi = 3.14159265358979323846;
 
+// CPU (2026-12-03, same output to rounding error): the FFT's rotation factors come from a table kept per size, a convolution is two
+// transforms (both real inputs in one), and the reverb impulse responses are made once. The tables are shared by every thread (the
+// engine starts one per line) and are never freed or changed once made: about 16 bytes per sample of the longest sentence so far.
+inline const std::vector<cpx>& Twiddles(size_t n) {  // e^(-2 pi i k / n), k < n/2
+  static std::mutex m; static std::array<std::vector<cpx>, 48> tab;
+  int lg = 0; while (((size_t)1 << lg) < n) lg++;
+  std::lock_guard<std::mutex> lk(m);
+  auto& t = tab[lg];
+  if (t.size() != n / 2) { t.resize(n / 2); for (size_t k = 0; k < n / 2; k++) t[k] = cpx(std::cos(2 * kPi * k / n), -std::sin(2 * kPi * k / n)); }
+  return t;
+}
 inline void Fft(std::vector<cpx>& a, bool inv) {  // in place, size a power of two
   const size_t n = a.size();
+  if (n < 2) return;
   for (size_t i = 1, j = 0; i < n; i++) {
     size_t bit = n >> 1;
     for (; j & bit; bit >>= 1) j ^= bit;
     j ^= bit;
     if (i < j) std::swap(a[i], a[j]);
   }
+  const std::vector<cpx>& tw = Twiddles(n);
+  double* d = reinterpret_cast<double*>(a.data()); const double* t = reinterpret_cast<const double*>(tw.data());  // re, im pairs
+  const double sg = inv ? -1.0 : 1.0;
   for (size_t len = 2; len <= n; len <<= 1) {
-    double ang = 2 * kPi / (double)len * (inv ? 1 : -1);
-    cpx wl(std::cos(ang), std::sin(ang));
+    const size_t half = len / 2, step = n / len;
     for (size_t i = 0; i < n; i += len) {
-      cpx w(1);
-      for (size_t j = 0; j < len / 2; j++) {
-        cpx u = a[i + j], v = a[i + j + len / 2] * w;
-        a[i + j] = u + v; a[i + j + len / 2] = u - v; w *= wl;
+      double* p = d + 2 * i; double* q = p + 2 * half;
+      for (size_t j = 0; j < half; j++) {
+        const double wr = t[2 * j * step], wi = sg * t[2 * j * step + 1];
+        const double vr = q[2 * j] * wr - q[2 * j + 1] * wi, vi = q[2 * j] * wi + q[2 * j + 1] * wr;
+        const double ur = p[2 * j], ui = p[2 * j + 1];
+        p[2 * j] = ur + vr; p[2 * j + 1] = ui + vi; q[2 * j] = ur - vr; q[2 * j + 1] = ui - vi;
       }
     }
   }
-  if (inv) for (auto& x : a) x /= (double)n;
+  if (inv) { const double sc = 1.0 / (double)n; for (size_t i = 0; i < 2 * n; i++) d[i] *= sc; }
 }
 inline size_t Pow2(size_t n) { size_t p = 1; while (p < n) p <<= 1; return p; }
 inline std::vector<double> Convolve(const std::vector<double>& x, const std::vector<double>& h) {  // full linear convolution
   if (x.empty() || h.empty()) return {};
   size_t n = x.size() + h.size() - 1, N = Pow2(n);
-  std::vector<cpx> A(N), B(N);
-  for (size_t i = 0; i < x.size(); i++) A[i] = x[i];
-  for (size_t i = 0; i < h.size(); i++) B[i] = h[i];
-  Fft(A, false); Fft(B, false);
-  for (size_t i = 0; i < N; i++) A[i] *= B[i];
-  Fft(A, true);
+  std::vector<cpx> Z(N), P(N);                                    // z = x + i h: X = (Z[k] + conj Z[-k]) / 2, H = (Z[k] - conj Z[-k]) / 2i
+  for (size_t i = 0; i < x.size(); i++) Z[i] = x[i];
+  for (size_t i = 0; i < h.size(); i++) Z[i] += cpx(0, h[i]);
+  Fft(Z, false);
+  for (size_t k = 0; k < N; k++) {
+    const cpx a = Z[k], c = std::conj(Z[(N - k) & (N - 1)]);
+    const cpx X = 0.5 * (a + c), H = cpx(0, -0.5) * (a - c);
+    P[k] = cpx(X.real() * H.real() - X.imag() * H.imag(), X.real() * H.imag() + X.imag() * H.real());
+  }
+  Fft(P, true);
   std::vector<double> y(n);
-  for (size_t i = 0; i < n; i++) y[i] = A[i].real();
+  for (size_t i = 0; i < n; i++) y[i] = P[i].real();
   return y;
 }
 
@@ -224,18 +247,24 @@ inline std::vector<float> SubOctave(const std::vector<float>& in, double sr) {
 }
 
 // ---- ghost (ethereal_fx.rre wet 0.5, lead 'none')
-inline std::vector<double> Ir(double sr, double rt60, double pre, double damp, uint64_t seed) {
+inline std::vector<double> IrMake(double sr, double rt60, double pre, double damp, uint64_t seed) {
   size_t n = (size_t)(rt60 * sr), p = (size_t)(pre * sr); std::vector<double> h(p + n, 0.0); Rng r(seed);
   double z = 0, e = 0;
   for (size_t i = 0; i < n; i++) { double v = r.N() * std::exp(-6.9 * (i / sr) / rt60); z = (1 - damp) * v + damp * z; h[p + i] = z; e += z * z; }
   for (auto& v : h) v /= std::sqrt(e);
   return h;
 }
+inline const std::vector<double>& Ir(double sr, double rt60, double pre, double damp, uint64_t seed) {  // made once, kept
+  static std::mutex m; static std::map<std::array<double, 5>, std::vector<double>> c;
+  const std::array<double, 5> k{sr, rt60, pre, damp, (double)seed}; std::lock_guard<std::mutex> lk(m);
+  auto it = c.find(k); if (it == c.end()) it = c.emplace(k, IrMake(sr, rt60, pre, damp, seed)).first;
+  return it->second;
+}
 inline std::vector<float> Ghost(const std::vector<float>& in, double sr, double wet = 0.5) {
   std::vector<double> x(in.begin(), in.end()); if (x.empty()) return in;
   const double rx = Rms(x);
   std::vector<double> xr(x.rbegin(), x.rend());
-  auto h = Ir(sr, 0.9, 0.0, 0.35, 1); auto rv = Convolve(xr, h); std::reverse(rv.begin(), rv.end());
+  const auto& h = Ir(sr, 0.9, 0.0, 0.35, 1); auto rv = Convolve(xr, h); std::reverse(rv.begin(), rv.end());
   const size_t L = h.size() - 1;                                   // rv[L + i] lines up with x[i]
   auto hall = Convolve(x, Ir(sr, 2.2, 0.02, 0.35, 2));
   size_t k = (size_t)(0.28 * sr); std::vector<double> ec(x.size() + (size_t)(1.5 * sr), 0.0);
@@ -253,13 +282,19 @@ inline std::vector<float> Ghost(const std::vector<float>& in, double sr, double 
 // ---- halls (2026-12-03, demon_vrykul_fx.py): optional 'dark' (low shelf 160 Hz +3 dB, 2nd-order low pass 4.5 kHz), optional sub octave
 // (SubOctave on the darkened voice), then a noise-tail hall: rt60 s, tail low passed at lpHz, 15 ms pre-delay, mixed at 2 * wet of the
 // voice's RMS (earthen_fx._room / demon_vrykul_fx._hall). Levels calibrated on the game's word-offset decay.
-inline std::vector<double> RoomIr(double sr, double rt60, double lpHz, uint64_t seed) {
+inline std::vector<double> RoomIrMake(double sr, double rt60, double lpHz, uint64_t seed) {
   size_t n = (size_t)(rt60 * sr), p = (size_t)(0.015 * sr); std::vector<double> t(n); Rng r(seed);
   for (size_t i = 0; i < n; i++) t[i] = r.N() * std::exp(-6.9 * (i / sr) / rt60);
   Butter4LowPass(t, sr, lpHz);
   double e = 0; for (double v : t) e += v * v;
   std::vector<double> h(p + n, 0.0); for (size_t i = 0; i < n; i++) h[p + i] = t[i] / std::sqrt(e);
   return h;
+}
+inline const std::vector<double>& RoomIr(double sr, double rt60, double lpHz, uint64_t seed) {  // made once, kept
+  static std::mutex m; static std::map<std::array<double, 4>, std::vector<double>> c;
+  const std::array<double, 4> k{sr, rt60, lpHz, (double)seed}; std::lock_guard<std::mutex> lk(m);
+  auto it = c.find(k); if (it == c.end()) it = c.emplace(k, RoomIrMake(sr, rt60, lpHz, seed)).first;
+  return it->second;
 }
 inline std::vector<float> Hall(const std::vector<float>& in, double sr, bool dark, bool sub, double rt60, double lpHz, double wet) {
   std::vector<double> x(in.begin(), in.end()); if (x.empty()) return in;
