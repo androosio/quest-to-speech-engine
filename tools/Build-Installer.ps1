@@ -93,6 +93,8 @@ $files = foreach ($line in Get-Content (Join-Path $Installer 'voices-info.txt'))
     if ($line -notmatch '^([0-9a-f]{64}) (\d+) (\S+)$') { throw "voices-info.txt: not '<sha256> <size> <path>': $line" }
     $hash, $size, $path = $Matches[1], [long]$Matches[2], $Matches[3]
     $p = $path.Split('/')
+    # Plain names only: a '..' or a drive letter here would make the setup write outside its folder.
+    if ($p | Where-Object { $_ -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' }) { throw "voices-info.txt: not a plain path: $path" }
     if ($p.Count -eq 2 -and $p[1] -like '*.onnx') { $dest = "models\$($p[1])"; $model = $true }
     elseif ($p.Count -eq 2 -and $p[1] -like '*.interj') { $dest = "models\$($p[1])"; $model = $false }  # small: the model's marker
     elseif ($p.Count -eq 4 -and $p[1] -eq 'styles') { $dest = "styles\$($p[2])\$($p[3])"; $model = $false }

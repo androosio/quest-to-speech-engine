@@ -275,8 +275,27 @@ std::vector<std::string> SplitSentences(const std::string& text) {
 }
 
 
+// Paths are UTF-8 (the voice token's values; %LOCALAPPDATA% read as UTF-16): on Windows files are opened by their UTF-16
+// name, so a non-ASCII Windows user name or install folder works (2026-12-03: the ANSI name was converted as UTF-8,
+// which pointed the cache at a folder that does not exist).
+#ifdef _WIN32
+static std::wstring Wide(const std::string& s) {
+  std::wstring w(s.size(), L' ');
+  w.resize(MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], (int)w.size()));
+  return w;
+}
+static std::string Narrow(const std::wstring& w) {
+  std::string s(w.size() * 3, ' ');
+  s.resize(WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], (int)s.size(), nullptr, nullptr));
+  return s;
+}
+static std::ifstream OpenIn(const std::string& path, std::ios::openmode mode) { return std::ifstream(Wide(path), mode); }
+#else
+static std::ifstream OpenIn(const std::string& path, std::ios::openmode mode) { return std::ifstream(path, mode); }
+#endif
+
 bool LoadStyle(const std::string& path, std::vector<float>* style, std::string* err) {
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f = OpenIn(path, std::ios::binary);
   if (!f) { *err = "cannot open style " + path; return false; }
   style->assign(kStyleDim, 0.f);
   f.read(reinterpret_cast<char*>(style->data()), kStyleDim * sizeof(float));
@@ -285,23 +304,16 @@ bool LoadStyle(const std::string& path, std::vector<float>* style, std::string* 
 }
 
 // ---- ONNX engine ----
-static bool FileExists(const std::string& p) { std::ifstream f(p, std::ios::binary); return (bool)f; }
-#ifdef _WIN32
-static std::wstring Wide(const std::string& s) {
-  std::wstring w(s.size(), L' ');
-  w.resize(MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], (int)w.size()));
-  return w;
-}
-#endif
+static bool FileExists(const std::string& p) { std::ifstream f = OpenIn(p, std::ios::binary); return (bool)f; }
 static std::string OptimizedCachePath(const std::string& model) {
   std::string dir;
 #ifdef _WIN32
-  char buf[MAX_PATH]; DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+  wchar_t buf[MAX_PATH]; DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
   if (!n || n >= MAX_PATH) return {};
-  dir = std::string(buf) + "\\StyleTTS2 Voices";
-  CreateDirectoryA(dir.c_str(), nullptr);
+  dir = Narrow(buf) + "\\StyleTTS2 Voices";
+  CreateDirectoryW(Wide(dir).c_str(), nullptr);
   WIN32_FILE_ATTRIBUTE_DATA fa;
-  if (!GetFileAttributesExA(model.c_str(), GetFileExInfoStandard, &fa)) return {};
+  if (!GetFileAttributesExW(Wide(model).c_str(), GetFileExInfoStandard, &fa)) return {};
   unsigned long long key = ((unsigned long long)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) ^ ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime);
   std::string base = model.substr(model.find_last_of("\\/") + 1);
   return dir + "\\" + base + "." + std::to_string(key) + ".ort";
@@ -320,16 +332,16 @@ static void DeleteOldCaches(const std::string& cache) {
   size_t slash = cache.find_last_of('\\'), keyDot = cache.rfind('.', cache.size() - 5);  // the '.' before <key>.ort
   if (slash == std::string::npos || keyDot == std::string::npos || keyDot < slash) return;
   const std::string dir = cache.substr(0, slash + 1), stem = cache.substr(slash + 1, keyDot - slash);  // "<model file>."
-  WIN32_FIND_DATAA fd;
-  HANDLE h = FindFirstFileA((dir + stem + "*.ort").c_str(), &fd);
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(Wide(dir + stem + "*.ort").c_str(), &fd);
   if (h == INVALID_HANDLE_VALUE) return;
   do {
-    const std::string name = fd.cFileName;
+    const std::string name = Narrow(fd.cFileName);
     if (name.size() <= stem.size() + 4 || _strnicmp(name.c_str(), stem.c_str(), stem.size()) != 0) continue;
     const std::string key = name.substr(stem.size(), name.size() - stem.size() - 4);
     if (key.find_first_not_of("0123456789") != std::string::npos) continue;  // "x.onnx." must not take "x.onnx.old.1.ort"
-    if (_stricmp((dir + name).c_str(), cache.c_str()) != 0) DeleteFileA((dir + name).c_str());
-  } while (FindNextFileA(h, &fd));
+    if (_stricmp((dir + name).c_str(), cache.c_str()) != 0) DeleteFileW(Wide(dir + name).c_str());
+  } while (FindNextFileW(h, &fd));
   FindClose(h);
 #else
   (void)cache;
@@ -368,7 +380,7 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
   std::string cache = OptimizedCachePath(path);
   if (!cache.empty()) DeleteOldCaches(cache);  // on every load, not only when a new cache is written: old ones are there already
   if (!cache.empty() && FileExists(cache)) {
-    std::ifstream f(cache, std::ios::binary | std::ios::ate);
+    std::ifstream f = OpenIn(cache, std::ios::binary | std::ios::ate);
     bytes->resize((size_t)f.tellg()); f.seekg(0); f.read(bytes->data(), (std::streamsize)bytes->size());
     so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
     so.AddConfigEntry("session.use_ort_model_bytes_directly", "1");
@@ -408,7 +420,7 @@ static Ort::Env& GlobalEnv(int threads) {
 }
 
 bool Engine::Load(const std::string& modelPath, int threads, std::string* err, std::string* note, bool allowStreaming) {
-  interj_ = getenv("ST2_INTERJ") != nullptr || std::ifstream(WithSuffix(modelPath, ".interj")).good();
+  interj_ = getenv("ST2_INTERJ") != nullptr || FileExists(WithSuffix(modelPath, ".interj"));
   try {
     impl_ = std::make_unique<Impl>();
     Ort::Env& env = GlobalEnv(threads);
@@ -698,6 +710,7 @@ bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<floa
                              std::string* err, const std::string& voice) {
   std::vector<int64_t> ids = Tokenize(Phonemize("... " + sentence, voice));
   if (ids.size() < 2) return true;
+  if (ids.size() > 510) ids.resize(510);  // PL-BERT position limit (few ASCII letters, but many others: a long non-English line)
   std::vector<float> best;
   double bestLen = 1e9;
   std::lock_guard<std::mutex> lk(runMutex_);
@@ -738,7 +751,8 @@ bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& s
   if (letters < kMinSentenceLetters && BareInterjectionsOnly(sentence) && !getenv("ST2_SPEAK_BARE") &&
       !(interj_ && shortStyle && SpokenBare(sentence)))
     return true;
-  if (letters < kMinSentenceLetters && !interj_) return SynthesizeShort(sentence, style, speed, onChunk, err, voice);
+  // (Not a long line with few ASCII letters, e.g. one in another script: that is no short sentence, and four tries of it take long.)
+  if (letters < kMinSentenceLetters && !interj_ && sentence.size() < 64) return SynthesizeShort(sentence, style, speed, onChunk, err, voice);
   std::vector<int64_t> ids = Tokenize(Phonemize(sentence, voice, interj_));
   if (getenv("ST2_DEBUG_PHON")) fprintf(stderr, "phon[%s]: %s\n", interj_ ? "interj" : "espeak", Phonemize(sentence, voice, interj_).c_str());
   if (ids.size() < 2) return true;

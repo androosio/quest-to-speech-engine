@@ -18,6 +18,7 @@ call "%VCVARS%" >nul || exit /b 1
 
 :build
 if not exist out mkdir out
-set FLAGS=/nologo /O2 /EHsc /std:c++17 /MT /utf-8 /W3 /Isrc /I"%ORTINC%" /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX
+rem /guard:cf: Control Flow Guard (the compiler passes it on to the linker).
+set FLAGS=/nologo /O2 /EHsc /guard:cf /std:c++17 /MT /utf-8 /W3 /Isrc /I"%ORTINC%" /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX
 cl %FLAGS% src\st2core.cpp src\st2ops.cpp src\st2sapi.cpp /LD /Fe:out\st2sapi.dll /Foout\ /link /DEF:src\st2sapi.def ole32.lib advapi32.lib sapi.lib || exit /b 1
 cl %FLAGS% src\st2core.cpp src\st2ops.cpp src\st2say.cpp /Fe:out\st2say.exe /Foout\ || exit /b 1

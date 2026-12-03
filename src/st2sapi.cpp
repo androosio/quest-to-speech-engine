@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -72,13 +73,22 @@ static std::string ModuleDir() {
 }
 // Log file: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log (the model cache's folder), else %TEMP%\st2sapi.log.
 static void Log(const std::string& msg) {
-  char buf[MAX_PATH]; std::string paths[2];
-  DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
-  if (n && n < MAX_PATH) { std::string d = std::string(buf) + "\\StyleTTS2 Voices"; CreateDirectoryA(d.c_str(), nullptr); paths[0] = d + "\\st2sapi.log"; }
-  if (GetTempPathA(MAX_PATH, buf)) paths[1] = std::string(buf) + "st2sapi.log";
+  // UTF-16 paths: a Windows user name the ANSI code page cannot hold still gets its log beside the model cache.
+  wchar_t buf[MAX_PATH]; std::wstring paths[2];
+  DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+  if (n && n < MAX_PATH) { std::wstring d = std::wstring(buf) + L"\\StyleTTS2 Voices"; CreateDirectoryW(d.c_str(), nullptr); paths[0] = d + L"\\st2sapi.log"; }
+  n = GetTempPathW(MAX_PATH, buf);
+  if (n && n < MAX_PATH) paths[1] = std::wstring(buf) + L"st2sapi.log";
   for (auto& p : paths) {
     if (p.empty()) continue;
-    FILE* f = fopen(p.c_str(), "a");
+    // Once per process: a log over 4 MB becomes st2sapi.log.old (replacing the last one), so it never grows without end.
+    static std::once_flag trimmed;
+    std::call_once(trimmed, [&p] {
+      WIN32_FILE_ATTRIBUTE_DATA fa;
+      if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 4u << 20))
+        MoveFileExW(p.c_str(), (p + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+    });
+    FILE* f = _wfopen(p.c_str(), L"a");
     if (!f) continue;
     SYSTEMTIME t; GetLocalTime(&t);
     char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -182,6 +192,7 @@ struct PrefetchCache {
   double notBefore = 0;
   bool started = false;
   static constexpr size_t kMax = 64;
+  static constexpr size_t kMaxQueue = 64;  // sentences waiting: more are dropped (they are synthesised when their line comes)
 };
 static PrefetchCache g_pre;
 static double NowSec2() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -198,7 +209,10 @@ static void PrefetchWorker() {
       g_pre.running.insert(job.key);
     }
     std::vector<float> pcm; std::string err;
-    job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice, job.shortStyle);
+    // Nothing may leave a thread of the caller's process: an uncaught exception would close WoW.
+    try { job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice, job.shortStyle); }
+    catch (const std::exception& e) { pcm.clear(); Log(std::string("prefetch: ") + e.what()); }
+    catch (...) { pcm.clear(); Log("prefetch: unknown error"); }
     std::lock_guard<std::mutex> lk(g_pre.m);
     g_pre.running.erase(job.key);
     g_pre.done[job.key] = std::move(pcm); g_pre.order.push_back(job.key);
@@ -312,7 +326,15 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     *wfx = w; return S_OK;
   }
 
+  // Nothing may leave a COM method as a C++ exception (out of memory, a regex's limits): it would close the caller, WoW.
   STDMETHODIMP Speak(DWORD, REFGUID, const WAVEFORMATEX* fmt, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) override {
+    if (!site) return E_POINTER;
+    try { return SpeakImpl(fmt, frags, site); }
+    catch (const std::exception& e) { Log(std::string("Speak: ") + e.what()); }
+    catch (...) { Log("Speak: unknown error"); }
+    return E_FAIL;
+  }
+  HRESULT SpeakImpl(const WAVEFORMATEX* fmt, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) {
     // {stop} (2026-12-01): the addon stopped reading (window closed): WoW's StopSpeakingText can't reach audio the engine
     // plays itself, so the addon follows it with a silent "{stop}" request. Cut the direct playback; say nothing.
     for (const SPVTEXTFRAG* f = frags; f; f = f->pNext)
@@ -381,6 +403,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         bool queued = false;
         for (const auto& j : g_pre.queue) if (j.key == k) { queued = true; break; }
         if (queued) continue;
+        if (g_pre.queue.size() >= PrefetchCache::kMaxQueue) break;
         g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed, useShort(p)}); n++;
       }
       g_pre.notBefore = NowSec2() + 0.1;
@@ -388,18 +411,26 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       Log(Fmt("prefetch %s sp:%d: %d sentences queued", model_.c_str(), speaker, n));
       return S_OK;
     }
-    {
-      std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live++;  // the prefetch worker waits while a line is synthesising
-    }
     std::vector<std::string> keys; std::vector<std::vector<float>> styles; std::vector<char> shorts;
     for (const auto& p : pieces) { keys.push_back(keyFor(p)); styles.push_back(styleFor(p)); shorts.push_back(useShort(p)); }
 
     size_t chars = 0; for (auto& p : pieces) chars += p.text.size();
     auto pl = std::make_shared<Pipeline>();
     std::string voice = voice_;
+    {
+      std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live++;  // the prefetch worker waits while a line is synthesising
+    }
+    // If Speak leaves by an exception from here on: the worker stops and the direct player is cut.
+    std::shared_ptr<st2::DirectPlayer> dp;
+    struct OnThrow {
+      std::shared_ptr<Pipeline> pl; std::shared_ptr<st2::DirectPlayer>* dp; int n = std::uncaught_exceptions();
+      ~OnThrow() { if (std::uncaught_exceptions() > n) { pl->abort = true; if (*dp) (*dp)->Stop(); } }
+    } onThrow{pl, &dp};
+    try {
     std::thread([pl, pieces, engine, voice, keys, styles, shorts, trimCode, fx]() {
       bool first = true;
       st2fx::FxTail tail;  // an effect voice's reverb / echo tail, mixed into the next piece
+      try {
       for (size_t pi = 0; pi < pieces.size(); pi++) {
         const auto& p = pieces[pi];
         if (pl->abort) break;
@@ -438,9 +469,16 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         if (fx.Any()) { push(tail.Process(fx, whole, st2::kSampleRate)); first = false; }
       }
       { auto t = tail.Flush(); if (!t.empty() && !pl->abort) { std::lock_guard<std::mutex> lk(pl->m); pl->done.push_back(std::move(t)); pl->holdUntil.push_back(0); pl->cv.notify_all(); } }
+      // Nothing may leave this thread: an uncaught exception would close WoW. The line ends where it failed.
+      } catch (const std::exception& ex) { Log(std::string("synthesis thread: ") + ex.what()); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; }
+      catch (...) { Log("synthesis thread: unknown error"); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; }
       { std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live--; g_pre.cv.notify_all(); }
       std::lock_guard<std::mutex> lk(pl->m); pl->finished = true; pl->cv.notify_all();
     }).detach();
+    } catch (...) {  // the thread never started: it will not give the prefetch worker its turn back
+      std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live--; g_pre.cv.notify_all();
+      throw;
+    }
 
     // The format SAPI agreed (GetOutputFormat): 16 bit mono at the caller's rate; other rates go through st2::Resampler.
     const int outRate = (fmt && fmt->wFormatTag == WAVE_FORMAT_PCM && fmt->nChannels == 1 && fmt->wBitsPerSample == 16 &&
@@ -449,7 +487,6 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::vector<int16_t> buf; std::vector<float> res;
     // 2026-12-01 direct playback (token DirectPlayback=1, WoW only): the engine plays the 24 kHz audio itself and the caller gets
     // silence of the same length. ST2_DIRECT=1/0 (environment) forces it on/off in any process; ST2_DIRECT_MUTE=1 plays zeros (tests).
-    std::shared_ptr<st2::DirectPlayer> dp;
     if (DirectWanted() && chars > 1) {  // not for the addon's silent "{sp:0}." preload ping
       std::lock_guard<std::mutex> lk(g_directM);
       if (auto old = g_directLast.lock()) old->Stop();  // a new line cuts the one still playing

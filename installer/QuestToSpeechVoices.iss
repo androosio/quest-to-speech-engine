@@ -77,6 +77,7 @@ Type: files; Name: "{app}\register.log"
 ; model, and one more for every model update: gigabytes) and its log.
 Type: files; Name: "{localappdata}\StyleTTS2 Voices\*.ort"
 Type: files; Name: "{localappdata}\StyleTTS2 Voices\st2sapi.log"
+Type: files; Name: "{localappdata}\StyleTTS2 Voices\st2sapi.log.old"
 Type: dirifempty; Name: "{localappdata}\StyleTTS2 Voices"
 
 
