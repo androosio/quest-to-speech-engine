@@ -14,7 +14,8 @@ by Dielerorn and f-rolf, GPL-3.0). SapiFix is the same one: if you have both voi
 1. Install the [Quest To Speech addon](https://www.curseforge.com/wow/addons/quest-to-speech-qts),
    as on Windows.
 2. Close World of Warcraft (and Battle.net).
-3. Unzip `QuestToSpeechVoices-Linux.zip`, open a terminal in its folder, and run:
+3. Download [`QuestToSpeechVoices-Linux.zip`](https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Linux.zip),
+   unzip it, open a terminal in its folder, and run:
 
    ```
    bash install.sh

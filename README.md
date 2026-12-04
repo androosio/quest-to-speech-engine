@@ -4,6 +4,10 @@ A Windows SAPI 5 text-to-speech engine that runs fine-tuned StyleTTS2 voices on 
 World of Warcraft addon. WoW's `C_VoiceChat.SpeakText` reaches it through SAPI: one voice token per voice model, the
 speaker picked by a `{sp:N}` code at the start of the text.
 
+On Linux, WoW runs through Wine or Proton and the same engine and voices go into its prefix: `wine/` (its
+[README](wine/README.md)) builds `QuestToSpeechVoices-Linux.zip`, which runs the setup there and adds SapiFix, what
+Wine's SAPI lacks for WoW. Tested with WoW on CachyOS (Steam, Proton).
+
 - `src/st2core.*`: text (espeak-ng IPA, loaded at run time) to tokens to onnxruntime (C++ API, CPU) to 24 kHz PCM.
   Whole-sentence synthesis by default; optional chunked streaming (`<model>.front.onnx` + `<model>.gen.onnx`).
 - `src/st2ops.cpp`: fused activation custom ops (Snake, AdaIN+Snake): exact, 25-35% faster than the plain graph.
@@ -68,8 +72,8 @@ espeak-ng-data, `engine.cer`, `install.ps1`, licences; no voices):
 - push a tag `v<major>.<minor>.<patch>`: a GitHub release;
 - Actions tab, Run workflow: the pre-release "Test build" (tag `test-build`), replaced on each run.
 
-It needs no secrets. The workflow then builds the setup from the packaged engine (The setup, below) and publishes it
-beside the zip. Everything the build takes in is pinned: the GitHub actions by commit, onnxruntime, espeak-ng and Inno
+It needs no secrets. The workflow then builds the setup from the packaged engine (The setup, below) and
+`QuestToSpeechVoices-Linux.zip` (`wine/Build-Wine.ps1`), and publishes both beside the zip. Everything the build takes in is pinned: the GitHub actions by commit, onnxruntime, espeak-ng and Inno
 Setup by SHA-256 (`tools/Get-Pinned.ps1`); to update one, change its version and its commit or hash together.
 
 ## Signing

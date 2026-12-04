@@ -1,8 +1,9 @@
 # Builds the engine on Windows, signs its DLLs with a certificate made for this build only (tools/Sign-Release.ps1: the
 # private key is deleted in the same step; there is no kept signing key and no signing secret) and publishes it as
 # QuestToSpeechEngine.zip, and the voices' setup (QuestToSpeechVoices-Setup.exe: that engine + the voices, models
-# downloaded from Hugging Face). The setup itself is not signed.
-#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with both
+# downloaded from Hugging Face). The setup itself is not signed. With them, QuestToSpeechVoices-Linux.zip
+# (wine/Build-Wine.ps1): what runs that setup in WoW's Wine or Proton prefix, with SapiFix.
+#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with all three
 #   Run workflow (Actions tab)           -> the pre-release "Test build" (tag test-build), replaced on each run
 # Everything the build takes in is pinned: the actions by commit, the downloads (onnxruntime, espeak-ng, Inno Setup) by
 # SHA-256. To update one, change its version and its commit or hash together.
@@ -108,6 +109,11 @@ jobs:
       - name: Build the setup
         run: '& tools\Build-Installer.ps1 -Engine pkg\QuestToSpeechEngine -Version $env:VERSION -Out setup'
 
+      - name: Build the Linux zip (runs the setup under Wine and Proton, with SapiFix)
+        run: |
+          & wine\Build-Wine.ps1 -Out linux
+          Get-Item linux\QuestToSpeechVoices-Linux.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
       - name: Publish the test build
         if: github.ref_type != 'tag'
         shell: bash
@@ -117,7 +123,8 @@ jobs:
           # GitHub's API fails now and then (HTTP 500): each attempt starts over, up to 4 times.
           for attempt in 1 2 3 4; do
             gh release delete test-build --cleanup-tag --yes 2>/dev/null || true
-            if gh release create test-build QuestToSpeechEngine.zip setup/QuestToSpeechVoices-Setup.exe --prerelease \
+            if gh release create test-build QuestToSpeechEngine.zip setup/QuestToSpeechVoices-Setup.exe \
+                linux/QuestToSpeechVoices-Linux.zip --prerelease \
                 --target "$GITHUB_SHA" --title "Test build (${GITHUB_SHA::7})" \
                 --notes "Built from ${GITHUB_SHA::7} by a manual run of the release workflow. Replaced by the next one; not a release."; then
               exit 0
@@ -133,4 +140,5 @@ jobs:
           files: |
             QuestToSpeechEngine.zip
             setup/QuestToSpeechVoices-Setup.exe
+            linux/QuestToSpeechVoices-Linux.zip
           generate_release_notes: true
