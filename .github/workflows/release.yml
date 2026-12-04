@@ -141,4 +141,17 @@ jobs:
             QuestToSpeechEngine.zip
             setup/QuestToSpeechVoices-Setup.exe
             linux/QuestToSpeechVoices-Linux.zip
+          # In every release's notes, above the generated list of changes: the setup is unsigned, so Windows warns.
+          body: |
+            ## Installing
+
+            - **Windows:** close World of Warcraft, then run `QuestToSpeechVoices-Setup.exe`.
+            - **Linux:** unzip `QuestToSpeechVoices-Linux.zip` and run `bash install.sh` in its folder.
+
+            > **Windows may say "Windows protected your PC" when you run the setup.** The setup is not yet signed with a
+            > certificate Windows recognises, so SmartScreen warns about it; the warning is about the signature, not about
+            > anything found in the file. Click **More info**, then **Run anyway**. The engine is open source: its code
+            > is in this repository, and this setup was built from it by GitHub Actions.
+
+            More at [www.questtospeech.net](https://www.questtospeech.net).
           generate_release_notes: true
