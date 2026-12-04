@@ -1140,11 +1140,12 @@ begin
       FindClose(Found);
     end;
   Log(IntToStr(Count) + ' voices registered');
-  { The voices' version as one more voice, "Quest To Speech StyleTTS2 Voices <version>": WoW tells addons only the
-    voices' names, and the addon tells older voices by it. It speaks as the first voice, should anyone pick it. (Not
+  { The voices' version and the engine's as one more voice, "Quest To Speech StyleTTS2 Voices <version> Engine
+    <setup version>": WoW tells addons only the voices' names, and the addon tells older voices and an older engine
+    by it (2026-12-04: the engine's version added, the version lock). It speaks as the first voice, should anyone pick it. (Not
     the old voicepack's "Quest To Speech Voices <version>": the two install side by side.) }
   if Count > 0 then
-    RegisterVoiceAs('version', '{#AppName} {#VoicesVersion}', First, MaxModels, IdleMinutes);
+    RegisterVoiceAs('version', '{#AppName} {#VoicesVersion} Engine {#Version}', First, MaxModels, IdleMinutes);
   if Count = 0 then
     SuppressibleMsgBox('The voice engine is installed, but no voices are: run this setup again.', mbError, MB_OK, IDOK);
 end;
