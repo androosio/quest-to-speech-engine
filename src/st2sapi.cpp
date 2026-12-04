@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -201,6 +202,41 @@ struct Compressor {
 
 // The voice's effect for one piece: knows whether the piece is a shout (ends in '!'), for effects that open up on shouts (aspect).
 static st2fx::Fx PieceFx(st2fx::Fx fx, const std::string& text) { fx.shout = st2fx::EndsInBang(text); return fx; }
+
+// The addon's control codes, taken off the front of a request's first spoken text. Only a run of them at the very start
+// counts (the addon always sends them there: Queue.lua): a "{stop}" or "{pre}" further in is text like any other, so a
+// line that merely contains one (a chat message read by the client's own text to speech) cannot cut the playback, mute
+// itself or queue prefetch work.
+struct Codes { int speaker = 0; bool any = false, stop = false, prefetch = false, trim = false, noComp = false; };
+static Codes TakeCodes(std::string& text) {
+  Codes c; size_t i = 0;
+  auto lit = [&](const char* s) { size_t n = strlen(s); if (text.compare(i, n, s) != 0) return false; i += n; return true; };
+  auto num = [&](const char* s, int* v) {  // s, 1-18 digits, '}'
+    size_t n = strlen(s), j = i + n, d = j;
+    if (text.compare(i, n, s) != 0) return false;
+    while (d < text.size() && d - j < 18 && std::isdigit((unsigned char)text[d])) d++;
+    if (d == j || d >= text.size() || text[d] != '}') return false;
+    if (v) *v = (int)std::min<long long>(1000000, strtoll(text.c_str() + j, nullptr, 10));
+    i = d + 1; return true;
+  };
+  for (;;) {
+    size_t at = i;
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
+    if (num("{sp:", &c.speaker)) { c.any = true; continue; }
+    if (num("{u:", nullptr)) { c.any = true; continue; }  // the addon's per-request counter: dropped
+    if (lit("{stop}")) { c.stop = c.any = true; continue; }
+    if (lit("{pre}")) { c.prefetch = c.any = true; continue; }
+    if (lit("{trim}")) { c.trim = c.any = true; continue; }
+    if (lit("{nocomp}")) { c.noComp = c.any = true; continue; }
+    i = at; break;
+  }
+  text.erase(0, i);
+  return c;
+}
+static bool Spoken(const SPVTEXTFRAG* f) {
+  return f->State.eAction == SPVA_Speak || f->State.eAction == SPVA_Pronounce || f->State.eAction == SPVA_SpellOut;
+}
+static constexpr int kMaxSilenceMs = 10000;  // a <silence> tag's most: the addon's pauses are well under a second
 
 struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volume = 1.f; int silenceMs = 0; };
 
@@ -368,14 +404,17 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   HRESULT SpeakImpl(const WAVEFORMATEX* fmt, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) {
     // {stop} (2026-12-01): the addon stopped reading (window closed): WoW's StopSpeakingText can't reach audio the engine
     // plays itself, so the addon follows it with a silent "{stop}" request. Cut the direct playback; say nothing.
-    for (const SPVTEXTFRAG* f = frags; f; f = f->pNext)
-      if (f->pTextStart && Utf8(f->pTextStart, f->ulTextLen).find("{stop}") != std::string::npos) {
-        std::lock_guard<std::mutex> lk(g_directM);
-        if (auto old = g_directLast.lock()) { old->Stop(); Log("stop: direct playback cut"); }
-        for (auto& w : g_directTails) if (auto t = w.lock()) t->Stop();
-        g_directTails.clear();
-        return S_OK;
-      }
+    // The codes: at the start of the first spoken text only (TakeCodes).
+    const SPVTEXTFRAG* codeFrag = nullptr; std::string codeText; Codes codes;
+    for (const SPVTEXTFRAG* f = frags; f && !codeFrag; f = f->pNext)
+      if (Spoken(f) && f->pTextStart) { codeFrag = f; codeText = Utf8(f->pTextStart, f->ulTextLen); codes = TakeCodes(codeText); }
+    if (codes.stop) {
+      std::lock_guard<std::mutex> lk(g_directM);
+      if (auto old = g_directLast.lock()) { old->Stop(); Log("stop: direct playback cut"); }
+      for (auto& w : g_directTails) if (auto t = w.lock()) t->Stop();
+      g_directTails.clear();
+      return S_OK;
+    }
     // The model first, before parsing: also for the addon's silent "{sp:0}." preload ping, so it reloads an unloaded model.
     auto tStart = std::chrono::steady_clock::now();
     std::shared_ptr<st2::Engine> engine = Eng();
@@ -383,27 +422,14 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     long rate = 0; USHORT vol = 100;
     site->GetRate(&rate); site->GetVolume(&vol);
     // Gather pieces: text fragments split into sentences, silences kept in place. The first "{sp:N}" sets the speaker.
-    std::vector<Piece> pieces; int speaker = 0; bool speakerSeen = false, prefetch = false, trimCode = false, noComp = false;
+    std::vector<Piece> pieces; const int speaker = codes.speaker; const bool prefetch = codes.prefetch, trimCode = codes.trim, noComp = codes.noComp;
     for (const SPVTEXTFRAG* f = frags; f; f = f->pNext) {
       float speed = (float)std::pow(3.0, std::max(-10L, std::min(10L, rate + f->State.RateAdj)) / 10.0);
       speed = std::max(0.5f, std::min(2.5f, speed));
       float volume = vol / 100.f * f->State.Volume / 100.f;
-      if (f->State.eAction == SPVA_Silence) { Piece p; p.silenceMs = (int)f->State.SilenceMSecs; pieces.push_back(p); continue; }
-      if (f->State.eAction != SPVA_Speak && f->State.eAction != SPVA_Pronounce && f->State.eAction != SPVA_SpellOut) continue;
-      std::string text = Utf8(f->pTextStart, f->ulTextLen);
-      if (!speakerSeen) {
-        size_t a = text.find("{sp:");
-        if (a != std::string::npos) {
-          size_t b = text.find('}', a);
-          if (b != std::string::npos) { speaker = atoi(text.c_str() + a + 4); text.erase(a, b - a + 1); speakerSeen = true; }
-        }
-        size_t c;
-        if ((c = text.find("{pre}")) != std::string::npos) { prefetch = true; text.erase(c, 5); }
-        if ((c = text.find("{trim}")) != std::string::npos) { trimCode = true; text.erase(c, 6); }
-        if ((c = text.find("{nocomp}")) != std::string::npos) { noComp = true; text.erase(c, 8); }
-        // {u:N}: the addon's per-request counter (2026-12-01), so WoW never replays an identical request from its cache.
-        if ((c = text.find("{u:")) != std::string::npos) { size_t e = text.find('}', c); if (e != std::string::npos) text.erase(c, e - c + 1); }
-      }
+      if (f->State.eAction == SPVA_Silence) { Piece p; p.silenceMs = (int)std::min<ULONG>(kMaxSilenceMs, f->State.SilenceMSecs); pieces.push_back(p); continue; }
+      if (!Spoken(f)) continue;
+      std::string text = f == codeFrag ? codeText : Utf8(f->pTextStart, f->ulTextLen);
       for (auto& s : st2::SplitSentences(text)) { Piece p; p.text = s; p.speed = speed; p.volume = volume; pieces.push_back(p); }
     }
     for (auto& p : pieces) p.speaker = speaker;

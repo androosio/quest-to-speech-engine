@@ -48,7 +48,14 @@ DEFINE_GUID(FORMAT_WaveFormatEx, 0xc31adbae, 0x527f, 0x4ff5, 0xa2, 0x30, 0xf6, 0
 #define TITLE       L"Quest To Speech voices for Linux"
 #define SITE        L"https://www.questtospeech.net"
 #define SETUP_NAME  L"QuestToSpeechVoices-Setup.exe"
+/* A release build (wine\Build-Wine.ps1 -Setup -Tag) is tied to its release's setup: setup-pin.h has that file's
+ * address (SETUP_URL) and SHA-256 (SETUP_SHA256), and a download that is not that file is never run. A dev build has
+ * no pin: the latest release's setup, unchecked. */
+#ifdef HAVE_SETUP_PIN
+#include "setup-pin.h"
+#else
 #define SETUP_URL   L"https://github.com/androosio/quest-to-speech-engine/releases/latest/download/" SETUP_NAME
+#endif
 #define TOKENS      L"SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens"
 #define TOKEN_PREFIX L"QuestToSpeech_st2_"
 #define TEST_VOICE  TOKEN_PREFIX L"british_female"
@@ -167,7 +174,36 @@ static BOOL wow_running(WCHAR *name, size_t size)
 
 /* ---- 1. the voices' setup ----------------------------------------------------------------- */
 
-/* The setup: beside this file when it is there, else the newest, downloaded. */
+#ifdef SETUP_SHA256
+/* A file's SHA-256 in lower-case hex (65 characters with its end); FALSE if it cannot be read. */
+static BOOL file_sha256(const WCHAR *path, WCHAR *hex)
+{
+    static BYTE buffer[65536];
+    BYTE digest[32];
+    DWORD read = 0, size = sizeof(digest), i;
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    BOOL ok = FALSE;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    if (CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+        CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash))
+    {
+        while ((ok = ReadFile(file, buffer, sizeof(buffer), &read, NULL)) && read)
+            if (!(ok = CryptHashData(hash, buffer, read, 0))) break;
+        ok = ok && CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) && size == sizeof(digest);
+        if (ok) for (i = 0; i < sizeof(digest); i++) swprintf(hex + i * 2, 3, L"%02x", digest[i]);
+    }
+    if (hash) CryptDestroyHash(hash);
+    if (provider) CryptReleaseContext(provider, 0);
+    CloseHandle(file);
+    return ok;
+}
+#endif
+
+/* The setup: beside this file when it is there, else this release's, downloaded and checked (a dev build: the
+ * newest, unchecked). */
 static BOOL find_setup(WCHAR *path)
 {
     WCHAR *slash;
@@ -189,6 +225,21 @@ static BOOL find_setup(WCHAR *path)
         say(L"The download failed: %#lx", hr);
         return FALSE;
     }
+#ifdef SETUP_SHA256
+    {
+        WCHAR have[65];
+
+        if (!file_sha256(path, have) || _wcsicmp(have, SETUP_SHA256))
+        {
+            say(L"The downloaded setup is not this release's file (its SHA-256 differs): not run, deleted.");
+            DeleteFileW(path);
+            return FALSE;
+        }
+        say(L"The downloaded setup is this release's (SHA-256 %ls).", have);
+    }
+#else
+    say(L"A dev build: the downloaded setup is not checked.");
+#endif
     return TRUE;
 }
 
