@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Builds the Windows engine with MSVC from WSL (build.cmd, as the release workflow does). Output: /mnt/c/Users/you/st2sapi_build/out (st2sapi.dll, st2say.exe,
+# Builds the Windows engine with MSVC from WSL (build.cmd, as the release workflow does). Output: st2sapi_build/out in the Windows
+# user's profile, or in $ST2_BUILD_DIR when that is set (st2sapi.dll, st2say.exe,
 # st2_onnxruntime.dll, libespeak-ng.dll, espeak-ng-data). Also rebuilds the Linux test CLI.
 set -e
 cd "$(dirname "$0")"
-O=deps/ort; W=/mnt/c/Users/you/st2sapi_build
+O=deps/ort
+W=${ST2_BUILD_DIR:-$(wslpath "$(cmd.exe /c 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r')")/st2sapi_build}
 g++ -O2 -std=c++17 -Isrc -I$O/build/native/include src/st2core.cpp src/st2ops.cpp src/st2say.cpp -L$O/runtimes/linux-x64/native -lonnxruntime -ldl \
   -Wl,-rpath,$PWD/$O/runtimes/linux-x64/native -o build-linux/st2say
 mkdir -p $W/src $W/ort $W/out

@@ -28,7 +28,7 @@ by Dielerorn and f-rolf, GPL-3.0). SapiFix is the same one: if you have both voi
 5. It checks that the voices speak, silently, and says Done. Start WoW (restart it if it was open)
    and type `/qts` for the addon's settings.
 
-When there are new voices (the addon says so), run `bash install.sh` again: only the voices that
+When there are new voices (the addon says so), download the new zip and run its `bash install.sh`: only the voices that
 changed are downloaded.
 
 | | |
@@ -83,7 +83,8 @@ Disabled by default as it can cause crashes"). Wine has a SAPI, but not all that
 
 `QuestToSpeechVoices-Wine.exe`, in the prefix:
 
-1. runs the voices' setup (beside it, else downloaded from the engine's GitHub releases). The setup
+1. runs the voices' setup (beside it, else its own release's, downloaded from the engine's GitHub
+   releases and run only if its SHA-256 is the one this file was built with). The setup
    registers the voices in its own code, with no PowerShell, which Wine lacks;
 2. trusts the engine's certificate (`engine.cer`): the setup does it with crypt32, and this writes
    it into the trust stores' registry keys too, in case Wine did not keep it;

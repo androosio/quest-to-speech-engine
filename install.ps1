@@ -142,7 +142,8 @@ if (Test-Path $releaseCer) {
     }
 } else {
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $CertSubject -CertStoreLocation 'Cert:\CurrentUser\My' `
-    -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10)
+    -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10) `
+    -TextExtension @('2.5.29.19={critical}{text}CA=false')
 $cer = Join-Path $env:TEMP 'st2_engine.cer'
 Export-Certificate -Cert $cert -FilePath $cer | Out-Null
 foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') { Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null }

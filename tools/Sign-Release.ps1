@@ -24,7 +24,8 @@ if (-not ($files | Where-Object Name -eq 'st2sapi.dll')) { throw "no st2sapi.dll
 
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Quest To Speech StyleTTS2 Engine (build $Version)" `
     -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 `
-    -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10)
+    -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10) `
+    -TextExtension @('2.5.29.19={critical}{text}CA=false')  # an end entity: it can never issue another certificate
 try {
     Write-Host "certificate $($cert.Thumbprint) ($($cert.Subject)), made for this build"
     foreach ($f in $files) {
