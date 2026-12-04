@@ -5,7 +5,13 @@
 // Voice token values (HKLM\SOFTWARE\Microsoft\Speech\Voices\Tokens\<token>), written by install.ps1:
 //   CLSID      this engine's CLSID
 //   ModelPath  full path of the .onnx model
-//   StyleDir   folder with <speaker>_calm.bin (and optional <speaker>_shout.bin), float32[256] each
+//   StyleDir   folder with <speaker>_calm.bin (and optional <speaker>_shout.bin; optional <speaker>_short.bin = the style for a
+//              lone short sentence on a short-line-trained model, 2026-11-30), float32[256] each, and optional
+//              gains.txt: "<speaker> <dB>" per line, each speaker's gain to a common loudness (measured offline; a
+//              speaker not listed gets 0 dB). Output goes through a soft limiter, so a gain never clips.
+//              fx.txt (2026-12-03, optional): "<speaker> <effect> [a] [b]" per line, a post-effect on that voice (st2fx.h):
+//              cyborg [amount] [f0] (mechagnome), suboct (earthen), ghost [wet] (ethereal). Such a voice is synthesised a whole
+//              sentence at a time (no streaming within the sentence); reverb / echo tails run on into the next piece.
 //   DataDir    folder holding libespeak-ng.dll and espeak-ng-data\ (the engine DLL's folder by default)
 //   Threads    onnxruntime threads (DWORD; 0 or absent = physical cores - 2, clamped to 2..8: leaves cores for WoW)
 //   EspeakVoice espeak-ng voice for the phonemes (default en-us; en-029 for trolls, as the model was trained)
@@ -27,6 +33,7 @@
 // leading silence from the first sentence (the start of a line); {pre} prefetch: synthesise the text's sentences in
 // the background into a cache and return at once with no audio. WoW renders a whole utterance before it plays any of
 // it, so a line's later pieces are only quick if their audio is already cached when WoW asks for them.
+// {nocomp} (2026-12-03): no compressor on this line (the addon's "Compress voices" setting off); the soft limiter stays.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <sapi.h>
@@ -42,6 +49,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -51,6 +59,9 @@
 #include <vector>
 
 #include "st2core.h"
+#include "st2resample.h"
+#include "st2play.h"
+#include "st2fx.h"
 
 // {6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}
 static const CLSID CLSID_St2Engine = {0x6b0e7e21, 0x5c3f, 0x4d8a, {0x9f, 0x0b, 0x2a, 0x4c, 0x1e, 0x9d, 0x7b, 0x31}};
@@ -63,13 +74,22 @@ static std::string ModuleDir() {
 }
 // Log file: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log (the model cache's folder), else %TEMP%\st2sapi.log.
 static void Log(const std::string& msg) {
-  char buf[MAX_PATH]; std::string paths[2];
-  DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
-  if (n && n < MAX_PATH) { std::string d = std::string(buf) + "\\StyleTTS2 Voices"; CreateDirectoryA(d.c_str(), nullptr); paths[0] = d + "\\st2sapi.log"; }
-  if (GetTempPathA(MAX_PATH, buf)) paths[1] = std::string(buf) + "st2sapi.log";
+  // UTF-16 paths: a Windows user name the ANSI code page cannot hold still gets its log beside the model cache.
+  wchar_t buf[MAX_PATH]; std::wstring paths[2];
+  DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+  if (n && n < MAX_PATH) { std::wstring d = std::wstring(buf) + L"\\StyleTTS2 Voices"; CreateDirectoryW(d.c_str(), nullptr); paths[0] = d + L"\\st2sapi.log"; }
+  n = GetTempPathW(MAX_PATH, buf);
+  if (n && n < MAX_PATH) paths[1] = std::wstring(buf) + L"st2sapi.log";
   for (auto& p : paths) {
     if (p.empty()) continue;
-    FILE* f = fopen(p.c_str(), "a");
+    // Once per process: a log over 4 MB becomes st2sapi.log.old (replacing the last one), so it never grows without end.
+    static std::once_flag trimmed;
+    std::call_once(trimmed, [&p] {
+      WIN32_FILE_ATTRIBUTE_DATA fa;
+      if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 4u << 20))
+        MoveFileExW(p.c_str(), (p + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+    });
+    FILE* f = _wfopen(p.c_str(), L"a");
     if (!f) continue;
     SYSTEMTIME t; GetLocalTime(&t);
     char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -145,6 +165,43 @@ static DWORD TokenDword(ISpObjectToken* tok, const wchar_t* name, DWORD def) {
 }
 
 // One unit of output, in order: a sentence to synthesise, or silence.
+// Up to about -1.4 dBFS a sample passes unchanged; above, it bends smoothly towards full scale instead of clipping, so a
+// speaker's loudness gain can lift the rare loud peak without the crackle of a hard clip.
+static inline float SoftLimit(float x) {
+  const float t = 0.85f, a = std::fabs(x);
+  if (a <= t) return x;
+  const float y = t + (1.f - t) * std::tanh((a - t) / (1.f - t));
+  return x < 0 ? -y : y;
+}
+
+// 2026-12-03 (owner in game: 'the voices sound a little quiet in game and maybe need a bit of compression/limiting so they cut
+// through better'): every line goes through this before the soft limiter. RMS detector (10 ms), threshold -20 dBFS, ratio 2.5:1,
+// 6 dB soft knee, attack 5 ms / release 120 ms on the gain, +7 dB makeup: the voices (gains.txt: ~-16 dBFS active RMS) come out
+// ~4-5 dB louder and denser, the peaks held by SoftLimit. One per line (state carries across its chunks). ST2_COMP=0 turns it off.
+struct Compressor {
+  static constexpr double kThr = -20, kRatio = 2.5, kKnee = 6, kMakeup = 7;
+  double ms = 0, gDb = 0, aRms, aAtt, aRel;
+  bool on;
+  explicit Compressor(double sr) : aRms(1 - std::exp(-1 / (0.010 * sr))), aAtt(1 - std::exp(-1 / (0.005 * sr))),
+                                   aRel(1 - std::exp(-1 / (0.120 * sr))) { const char* e = getenv("ST2_COMP"); on = !(e && *e == '0'); }
+  void Run(std::vector<float>& x) {
+    if (!on) return;
+    for (auto& v : x) {
+      ms += aRms * ((double)v * v - ms);
+      const double lvl = 10 * std::log10(ms + 1e-12), over = lvl - kThr;
+      double gr = 0;
+      if (over >= kKnee / 2) gr = (1 / kRatio - 1) * over;
+      else if (over > -kKnee / 2) { const double o = over + kKnee / 2; gr = (1 / kRatio - 1) * o * o / (2 * kKnee); }
+      const double target = gr + kMakeup;
+      gDb += (target < gDb ? aAtt : aRel) * (target - gDb);
+      v = (float)(v * std::pow(10.0, gDb / 20));
+    }
+  }
+};
+
+// The voice's effect for one piece: knows whether the piece is a shout (ends in '!'), for effects that open up on shouts (aspect).
+static st2fx::Fx PieceFx(st2fx::Fx fx, const std::string& text) { fx.shout = st2fx::EndsInBang(text); return fx; }
+
 struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volume = 1.f; int silenceMs = 0; };
 
 // Synthesise-ahead: a detached worker renders pieces in order while Speak writes the finished ones, so a PC only
@@ -154,7 +211,7 @@ struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volum
 // job only when no live request is synthesising (and not within 100 ms of a prefetch request, so the line's first
 // piece, sent just after it, gets the CPU first).
 struct PrefetchCache {
-  struct Job { std::shared_ptr<st2::Engine> eng; std::string key, text, voice; std::vector<float> style; float speed; };
+  struct Job { std::shared_ptr<st2::Engine> eng; std::string key, text, voice; std::vector<float> style; float speed; bool shortStyle; };
   std::mutex m; std::condition_variable cv;
   std::deque<Job> queue;
   std::map<std::string, std::vector<float>> done;
@@ -164,6 +221,7 @@ struct PrefetchCache {
   double notBefore = 0;
   bool started = false;
   static constexpr size_t kMax = 64;
+  static constexpr size_t kMaxQueue = 64;  // sentences waiting: more are dropped (they are synthesised when their line comes)
 };
 static PrefetchCache g_pre;
 static double NowSec2() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -180,7 +238,10 @@ static void PrefetchWorker() {
       g_pre.running.insert(job.key);
     }
     std::vector<float> pcm; std::string err;
-    job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice);
+    // Nothing may leave a thread of the caller's process: an uncaught exception would close WoW.
+    try { job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice, job.shortStyle); }
+    catch (const std::exception& e) { pcm.clear(); Log(std::string("prefetch: ") + e.what()); }
+    catch (...) { pcm.clear(); Log("prefetch: unknown error"); }
     std::lock_guard<std::mutex> lk(g_pre.m);
     g_pre.running.erase(job.key);
     g_pre.done[job.key] = std::move(pcm); g_pre.order.push_back(job.key);
@@ -194,7 +255,21 @@ struct Pipeline {
   std::deque<std::vector<float>> done;
   std::deque<double> holdUntil;  // per chunk in done: steady-clock seconds before which it must not start (0 = none)
   bool finished = false, failed = false; std::atomic<bool> abort{false};
+  std::vector<float> endTail;  // an effect voice's tail after the line's last sentence (2026-12-03): direct playback plays it under the next line
 };
+
+// 2026-12-01: the rate the engine delivers: the caller's own when it asks for plain 16 bit mono PCM at 8-48 kHz (WoW asks for
+// 16 kHz), so SAPI converts nothing (its converter has no anti-alias filter); otherwise the model's 24 kHz.
+static int OutRate(const GUID* id, const WAVEFORMATEX* t) {
+  if (id && *id == SPDFID_WaveFormatEx && t && t->wFormatTag == WAVE_FORMAT_PCM && t->nChannels == 1 && t->wBitsPerSample == 16 &&
+      t->nSamplesPerSec >= 8000 && t->nSamplesPerSec <= 48000) return (int)t->nSamplesPerSec;
+  return st2::kSampleRate;
+}
+
+// The direct player still playing (st2play.h), process-wide: a new line or a {stop} request cuts it.
+static std::mutex g_directM;
+static std::weak_ptr<st2::DirectPlayer> g_directLast;
+static std::vector<std::weak_ptr<st2::DirectPlayer>> g_directTails;  // earlier lines still ringing out their effect tails (2026-12-03)
 
 class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
  public:
@@ -221,7 +296,9 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::string data = TokenString(tok, L"DataDir", dir), model = TokenString(tok, L"ModelPath", dir + "\\model.onnx");
     styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
     voice_ = TokenString(tok, L"EspeakVoice", "en-us");
-    streaming_ = TokenDword(tok, L"Streaming", 0) != 0;
+    LoadGains(); LoadFx();
+    streaming_ = TokenDword(tok, L"Streaming", 1) != 0;  // 2026-12-01: default on: a model streams when its .front/.gen pair is installed
+    direct_ = TokenDword(tok, L"DirectPlayback", 1) != 0;  // default ON (owner 2026-12-01); 0 = through SAPI/WoW
     shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
     threads_ = (int)TokenDword(tok, L"Threads", 0);
     if (threads_ <= 0) threads_ = AutoThreads();
@@ -258,17 +335,47 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   }
 
   // ISpTTSEngine
-  STDMETHODIMP GetOutputFormat(const GUID*, const WAVEFORMATEX*, GUID* fmtId, WAVEFORMATEX** wfx) override {
+  STDMETHODIMP GetOutputFormat(const GUID* targetId, const WAVEFORMATEX* target, GUID* fmtId, WAVEFORMATEX** wfx) override {
     if (!fmtId || !wfx) return E_POINTER;
+    // 2026-12-01: in game the voice sounds like a lower sample rate (owner's recording: -8..-10 dB at 5-11 kHz and images above
+    // 12 kHz that a 24 kHz engine can't make): log the format the caller (WoW's audio output) asks SAPI for, once per format.
+    {
+      std::string t = !target ? std::string("none") : Fmt("tag %u, %lu Hz, %u bit, %u ch", (unsigned)target->wFormatTag,
+          (unsigned long)target->nSamplesPerSec, (unsigned)target->wBitsPerSample, (unsigned)target->nChannels);
+      std::string id = !targetId ? "null" : *targetId == SPDFID_WaveFormatEx ? "WaveFormatEx" : *targetId == SPDFID_Text ? "Text" :
+          *targetId == GUID_NULL ? "GUID_NULL" : "other";
+      static std::mutex fm; static std::set<std::string> seen;
+      std::lock_guard<std::mutex> lk(fm);
+      if (seen.insert(id + t).second) Log(Fmt("output format asked for: %s, %s -> the engine delivers %d Hz 16 bit mono", id.c_str(), t.c_str(), OutRate(targetId, target)));
+    }
+    const DWORD outRate = (DWORD)OutRate(targetId, target);
     *fmtId = SPDFID_WaveFormatEx;
     auto* w = (WAVEFORMATEX*)CoTaskMemAlloc(sizeof(WAVEFORMATEX));
     if (!w) return E_OUTOFMEMORY;
-    w->wFormatTag = WAVE_FORMAT_PCM; w->nChannels = 1; w->nSamplesPerSec = st2::kSampleRate; w->wBitsPerSample = 16;
-    w->nBlockAlign = 2; w->nAvgBytesPerSec = st2::kSampleRate * 2; w->cbSize = 0;
+    w->wFormatTag = WAVE_FORMAT_PCM; w->nChannels = 1; w->nSamplesPerSec = outRate; w->wBitsPerSample = 16;
+    w->nBlockAlign = 2; w->nAvgBytesPerSec = outRate * 2; w->cbSize = 0;
     *wfx = w; return S_OK;
   }
 
-  STDMETHODIMP Speak(DWORD, REFGUID, const WAVEFORMATEX*, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) override {
+  // Nothing may leave a COM method as a C++ exception (out of memory, a regex's limits): it would close the caller, WoW.
+  STDMETHODIMP Speak(DWORD, REFGUID, const WAVEFORMATEX* fmt, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) override {
+    if (!site) return E_POINTER;
+    try { return SpeakImpl(fmt, frags, site); }
+    catch (const std::exception& e) { Log(std::string("Speak: ") + e.what()); }
+    catch (...) { Log("Speak: unknown error"); }
+    return E_FAIL;
+  }
+  HRESULT SpeakImpl(const WAVEFORMATEX* fmt, const SPVTEXTFRAG* frags, ISpTTSEngineSite* site) {
+    // {stop} (2026-12-01): the addon stopped reading (window closed): WoW's StopSpeakingText can't reach audio the engine
+    // plays itself, so the addon follows it with a silent "{stop}" request. Cut the direct playback; say nothing.
+    for (const SPVTEXTFRAG* f = frags; f; f = f->pNext)
+      if (f->pTextStart && Utf8(f->pTextStart, f->ulTextLen).find("{stop}") != std::string::npos) {
+        std::lock_guard<std::mutex> lk(g_directM);
+        if (auto old = g_directLast.lock()) { old->Stop(); Log("stop: direct playback cut"); }
+        for (auto& w : g_directTails) if (auto t = w.lock()) t->Stop();
+        g_directTails.clear();
+        return S_OK;
+      }
     // The model first, before parsing: also for the addon's silent "{sp:0}." preload ping, so it reloads an unloaded model.
     auto tStart = std::chrono::steady_clock::now();
     std::shared_ptr<st2::Engine> engine = Eng();
@@ -276,7 +383,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     long rate = 0; USHORT vol = 100;
     site->GetRate(&rate); site->GetVolume(&vol);
     // Gather pieces: text fragments split into sentences, silences kept in place. The first "{sp:N}" sets the speaker.
-    std::vector<Piece> pieces; int speaker = 0; bool speakerSeen = false, prefetch = false, trimCode = false;
+    std::vector<Piece> pieces; int speaker = 0; bool speakerSeen = false, prefetch = false, trimCode = false, noComp = false;
     for (const SPVTEXTFRAG* f = frags; f; f = f->pNext) {
       float speed = (float)std::pow(3.0, std::max(-10L, std::min(10L, rate + f->State.RateAdj)) / 10.0);
       speed = std::max(0.5f, std::min(2.5f, speed));
@@ -293,20 +400,32 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         size_t c;
         if ((c = text.find("{pre}")) != std::string::npos) { prefetch = true; text.erase(c, 5); }
         if ((c = text.find("{trim}")) != std::string::npos) { trimCode = true; text.erase(c, 6); }
+        if ((c = text.find("{nocomp}")) != std::string::npos) { noComp = true; text.erase(c, 8); }
+        // {u:N}: the addon's per-request counter (2026-12-01), so WoW never replays an identical request from its cache.
+        if ((c = text.find("{u:")) != std::string::npos) { size_t e = text.find('}', c); if (e != std::string::npos) text.erase(c, e - c + 1); }
       }
       for (auto& s : st2::SplitSentences(text)) { Piece p; p.text = s; p.speed = speed; p.volume = volume; pieces.push_back(p); }
     }
     for (auto& p : pieces) p.speaker = speaker;
-    std::vector<float> calm, shout; std::string err;
-    if (!LoadSpeakerStyles(speaker, &calm, &shout, &err)) { Log("Speak: " + err); return E_FAIL; }
+    std::vector<float> calm, shout, shortSt; std::string err;
+    if (!LoadSpeakerStyles(speaker, &calm, &shout, &shortSt, &err)) { Log("Speak: " + err); return E_FAIL; }
+    // The speaker's loudness gain (gains.txt) rides on each piece's volume: cached audio is stored without it.
+    const float gain = GainFor(speaker);
+    for (auto& p : pieces) p.volume *= gain;
+    const st2fx::Fx fx = FxFor(speaker);  // 2026-12-03 per-voice post-effect (fx.txt)
 
+    // 2026-11-30: a lone short sentence on a short-line-trained model gets the speaker's short style (<N>_short.bin).
+    auto useShort = [&](const Piece& p) { return !shortSt.empty() && engine->Interj() && st2::LoneShort(p.text); };
     auto styleFor = [&](const Piece& p) {
+      if (useShort(p)) return shortSt;
       std::vector<float> st = calm;
       if (shoutBlend_ > 0 && !shout.empty() && !p.text.empty() && p.text.back() == '!')
         for (int i = 0; i < st2::kStyleDim; i++) st[i] = (1 - shoutBlend_) * calm[i] + shoutBlend_ * shout[i];
       return st;
     };
-    auto keyFor = [&](const Piece& p) { return model_ + "|" + std::to_string(speaker) + "|" + std::to_string((int)(p.speed * 100)) + "|" + p.text; };
+    // The style folder is part of the key (2026-12-01): a model's male and female voices share it and both have a speaker N,
+    // so Tyrande's prefetched sentence was played as Malfurion's (night elf female/male sp:4, same quest line).
+    auto keyFor = [&](const Piece& p) { return model_ + "|" + styleDir_ + "|" + std::to_string(speaker) + "|" + std::to_string((int)(p.speed * 100)) + "|" + p.text; };
     if (prefetch) {
       std::lock_guard<std::mutex> lk(g_pre.m);
       if (!g_pre.started) { std::thread(PrefetchWorker).detach(); g_pre.started = true; }
@@ -318,24 +437,34 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         bool queued = false;
         for (const auto& j : g_pre.queue) if (j.key == k) { queued = true; break; }
         if (queued) continue;
-        g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed}); n++;
+        if (g_pre.queue.size() >= PrefetchCache::kMaxQueue) break;
+        g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed, useShort(p)}); n++;
       }
       g_pre.notBefore = NowSec2() + 0.1;
       g_pre.cv.notify_all();
       Log(Fmt("prefetch %s sp:%d: %d sentences queued", model_.c_str(), speaker, n));
       return S_OK;
     }
-    {
-      std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live++;  // the prefetch worker waits while a line is synthesising
-    }
-    std::vector<std::string> keys; std::vector<std::vector<float>> styles;
-    for (const auto& p : pieces) { keys.push_back(keyFor(p)); styles.push_back(styleFor(p)); }
+    std::vector<std::string> keys; std::vector<std::vector<float>> styles; std::vector<char> shorts;
+    for (const auto& p : pieces) { keys.push_back(keyFor(p)); styles.push_back(styleFor(p)); shorts.push_back(useShort(p)); }
 
     size_t chars = 0; for (auto& p : pieces) chars += p.text.size();
     auto pl = std::make_shared<Pipeline>();
     std::string voice = voice_;
-    std::thread([pl, pieces, engine, voice, keys, styles, trimCode]() {
+    {
+      std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live++;  // the prefetch worker waits while a line is synthesising
+    }
+    // If Speak leaves by an exception from here on: the worker stops and the direct player is cut.
+    std::shared_ptr<st2::DirectPlayer> dp;
+    struct OnThrow {
+      std::shared_ptr<Pipeline> pl; std::shared_ptr<st2::DirectPlayer>* dp; int n = std::uncaught_exceptions();
+      ~OnThrow() { if (std::uncaught_exceptions() > n) { pl->abort = true; if (*dp) (*dp)->Stop(); } }
+    } onThrow{pl, &dp};
+    try {
+    std::thread([pl, pieces, engine, voice, keys, styles, shorts, trimCode, fx]() {
       bool first = true;
+      st2fx::FxTail tail;  // an effect voice's reverb / echo tail, mixed into the next piece
+      try {
       for (size_t pi = 0; pi < pieces.size(); pi++) {
         const auto& p = pieces[pi];
         if (pl->abort) break;
@@ -343,7 +472,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         auto push = [&pl](std::vector<float>&& pcm, double holdUntil = 0) {
           std::lock_guard<std::mutex> lk(pl->m); pl->done.push_back(std::move(pcm)); pl->holdUntil.push_back(holdUntil); pl->cv.notify_all();
         };
-        if (p.silenceMs) { push(std::vector<float>((size_t)st2::kSampleRate * p.silenceMs / 1000, 0.f)); continue; }
+        if (p.silenceMs) { push(tail.Process({}, std::vector<float>((size_t)st2::kSampleRate * p.silenceMs / 1000, 0.f), st2::kSampleRate)); continue; }
         bool trim = first && trimCode;  // {trim}: the line's first sentence; its leading silence is pure waiting
         // Prefetched? Take it, wait for it if it is being made, or take a queued job over.
         std::vector<float> cached; bool have = false;
@@ -357,28 +486,71 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         }
         if (have) {
           for (auto& v : cached) v *= p.volume;
-          push(std::move(cached));
+          push(fx.Any() ? tail.Process(PieceFx(fx, p.text), cached, st2::kSampleRate) : std::move(cached));
           first = false;
           continue;
         }
+        std::vector<float> whole;  // effect voices: the whole sentence first, then the effect
         bool ok = engine->Synthesize(p.text, styles[pi], p.speed, [&](const float* x, size_t n, double hold) {
           std::vector<float> c(x, x + n);
           for (auto& v : c) v *= p.volume;
+          if (fx.Any()) { whole.insert(whole.end(), c.begin(), c.end()); return !pl->abort.load(); }
           push(std::move(c), hold > 0 && first ? NowSec() + hold : 0);
           first = false;
           return !pl->abort.load();
-        }, &e, voice, trim);
+        }, &e, voice, trim, shorts[pi] != 0);
         if (!ok) { Log("Synthesize: " + e); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; break; }
+        if (fx.Any()) { push(tail.Process(PieceFx(fx, p.text), whole, st2::kSampleRate)); first = false; }
       }
+      { auto t = tail.Flush(); if (!t.empty() && !pl->abort) { std::lock_guard<std::mutex> lk(pl->m); pl->endTail = std::move(t); } }
+      // Nothing may leave this thread: an uncaught exception would close WoW. The line ends where it failed.
+      } catch (const std::exception& ex) { Log(std::string("synthesis thread: ") + ex.what()); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; }
+      catch (...) { Log("synthesis thread: unknown error"); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; }
       { std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live--; g_pre.cv.notify_all(); }
       std::lock_guard<std::mutex> lk(pl->m); pl->finished = true; pl->cv.notify_all();
     }).detach();
+    } catch (...) {  // the thread never started: it will not give the prefetch worker its turn back
+      std::lock_guard<std::mutex> lk(g_pre.m); g_pre.live--; g_pre.cv.notify_all();
+      throw;
+    }
 
-    std::vector<int16_t> buf;
+    // The format SAPI agreed (GetOutputFormat): 16 bit mono at the caller's rate; other rates go through st2::Resampler.
+    const int outRate = (fmt && fmt->wFormatTag == WAVE_FORMAT_PCM && fmt->nChannels == 1 && fmt->wBitsPerSample == 16 &&
+                         fmt->nSamplesPerSec >= 8000 && fmt->nSamplesPerSec <= 48000) ? (int)fmt->nSamplesPerSec : st2::kSampleRate;
+    st2::Resampler rs(st2::kSampleRate, outRate);
+    std::vector<int16_t> buf; std::vector<float> res;
+    // 2026-12-01 direct playback (token DirectPlayback=1, WoW only): the engine plays the 24 kHz audio itself and the caller gets
+    // silence of the same length. ST2_DIRECT=1/0 (environment) forces it on/off in any process; ST2_DIRECT_MUTE=1 plays zeros (tests).
+    if (DirectWanted() && chars > 1) {  // not for the addon's silent "{sp:0}." preload ping
+      std::lock_guard<std::mutex> lk(g_directM);
+      // A new line cuts the one still playing, unless only its effect tail is left: that rings out under this line (2026-12-03).
+      if (auto old = g_directLast.lock()) {
+        if (old->OnlyTailLeft((size_t)(st2::kSampleRate * 0.4))) g_directTails.push_back(old); else old->Stop();
+      }
+      g_directTails.erase(std::remove_if(g_directTails.begin(), g_directTails.end(), [](const std::weak_ptr<st2::DirectPlayer>& w) { return w.expired(); }), g_directTails.end());
+      const char* mu = getenv("ST2_DIRECT_MUTE");
+      dp = st2::DirectPlayer::Start(st2::kSampleRate, mu && *mu == '1');
+      if (!dp->ok()) { static std::atomic<bool> told{false}; if (!told.exchange(true)) Log("direct playback unavailable (" + dp->err() + "): normal path"); dp.reset(); }
+      else g_directLast = dp;
+    }
+    size_t inTotal = 0, silenceOut = 0; std::vector<float> zeros;
+    auto write = [&](const std::vector<float>& x) {  // false: aborted or the site refused
+      buf.resize(x.size());
+      for (size_t i = 0; i < x.size(); i++) buf[i] = (int16_t)(SoftLimit(x[i]) * 32767.f);
+      // Write in ~100 ms chunks so an abort is noticed quickly.
+      for (size_t off = 0; off < buf.size(); off += outRate / 10) {
+        if (site->GetActions() & SPVES_ABORT) return false;
+        ULONG n = (ULONG)std::min<size_t>(outRate / 10, buf.size() - off) * 2, written = 0;
+        if (FAILED(site->Write(buf.data() + off, n, &written))) return false;
+      }
+      return true;
+    };
     double firstAudio = -1; size_t samples = 0; bool aborted = false;
+    Compressor comp(st2::kSampleRate); if (noComp) comp.on = false;
     auto logLine = [&]() {
-      Log(Fmt("line %s sp:%d %zu chars: first speech %.2fs, done %.2fs for %.1fs audio%s", model_.c_str(), speaker, chars,
-              firstAudio, Secs(tStart), samples / (double)st2::kSampleRate, aborted ? " (stopped early)" : ""));
+      Log(Fmt("line %s sp:%d %zu chars: first speech %.2fs, done %.2fs for %.1fs audio%s%s", model_.c_str(), speaker, chars,
+              firstAudio, Secs(tStart), samples / (double)st2::kSampleRate, aborted ? " (stopped early)" : "",
+              dp ? Fmt(" (direct playback, 24 kHz; SAPI volume %u)", (unsigned)vol).c_str() : ""));
     };
     for (;;) {
       std::vector<float> pcm;
@@ -399,15 +571,41 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       // first speech, not a SAPI <silence> piece (all zeros; the addon starts each line with a 0 ms one)
       if (firstAudio < 0 && std::any_of(pcm.begin(), pcm.end(), [](float x) { return x != 0.f; })) firstAudio = Secs(tStart);
       samples += pcm.size();
-      buf.resize(pcm.size());
-      for (size_t i = 0; i < pcm.size(); i++) buf[i] = (int16_t)(std::max(-1.f, std::min(1.f, pcm[i])) * 32767.f);
-      // Write in ~100 ms chunks so an abort is noticed quickly.
-      for (size_t off = 0; off < buf.size(); off += st2::kSampleRate / 10) {
-        if (site->GetActions() & SPVES_ABORT) { pl->abort = true; aborted = true; logLine(); return S_OK; }
-        ULONG n = (ULONG)std::min<size_t>(st2::kSampleRate / 10, buf.size() - off) * 2, written = 0;
-        if (FAILED(site->Write(buf.data() + off, n, &written))) { pl->abort = true; return S_OK; }
+      comp.Run(pcm);
+      if (dp) {
+        std::vector<int16_t> d(pcm.size());
+        for (size_t i = 0; i < pcm.size(); i++) d[i] = (int16_t)(SoftLimit(pcm[i]) * 32767.f);
+        dp->Push(d.data(), d.size());
+        inTotal += pcm.size();
+        size_t want = (size_t)((unsigned long long)inTotal * outRate / st2::kSampleRate);
+        zeros.assign(want - silenceOut, 0.f); silenceOut = want;
+        if (!write(zeros)) { dp->Stop(); pl->abort = true; aborted = (site->GetActions() & SPVES_ABORT) != 0; if (aborted) logLine(); return S_OK; }
+        continue;
       }
+      res.clear(); rs.Push(pcm.data(), pcm.size(), &res);
+      if (!write(res)) { pl->abort = true; aborted = (site->GetActions() & SPVES_ABORT) != 0; if (aborted) logLine(); return S_OK; }
     }
+    // The effect tail after the last sentence (2026-12-03). Direct playback: the player plays it, but the caller's silent stream
+    // ends with the speech, so the next line starts on time and this tail rings under it. Normal path: it has to be in the stream,
+    // so it is cut to 0.5 s (a whole ghost tail held the next sentence back ~2 s).
+    std::vector<float> endTail; { std::lock_guard<std::mutex> lk(pl->m); endTail.swap(pl->endTail); }
+    comp.Run(endTail);
+    if (dp) {
+      dp->MarkMainEnd();
+      if (!endTail.empty()) {
+        std::vector<int16_t> d(endTail.size());
+        for (size_t i = 0; i < endTail.size(); i++) d[i] = (int16_t)(SoftLimit(endTail[i]) * 32767.f);
+        dp->Push(d.data(), d.size());
+      }
+    } else if (!endTail.empty()) {
+      st2fx::CapTail(endTail, (size_t)(st2::kSampleRate * 0.5));
+      res.clear(); rs.Push(endTail.data(), endTail.size(), &res);
+      if (!res.empty()) write(res);
+      samples += endTail.size();
+    }
+    res.clear(); if (!dp) rs.Flush(&res);
+    if (!res.empty()) write(res);
+    if (dp) dp->Finish();  // the player plays the rest on its own thread; the caller's silent stream runs as long as the speech
     logLine();
     return S_OK;
   }
@@ -429,7 +627,36 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     }
     return e;
   }
-  bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::string* err) {
+  // gains.txt in the style folder: "<speaker> <dB>" per line ('#' starts a comment), clamped to -12..+18 dB.
+  void LoadGains() {
+    gains_.clear();
+    FILE* f = nullptr;
+    if (fopen_s(&f, (styleDir_ + "\\gains.txt").c_str(), "r") != 0 || !f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      int sp; float db;
+      if (line[0] != '#' && sscanf_s(line, "%d %f", &sp, &db) == 2 && sp >= 0)
+        gains_[sp] = std::pow(10.f, std::max(-12.f, std::min(18.f, db)) / 20.f);
+    }
+    fclose(f);
+    Log(Fmt("gains: %zu speakers in %s\\gains.txt", gains_.size(), styleDir_.c_str()));
+  }
+  // fx.txt in the style folder (2026-12-03): "<speaker> <effect> [a] [b]" per line ('#' starts a comment), see st2fx.h.
+  void LoadFx() {
+    fx_.clear();
+    FILE* f = nullptr;
+    if (fopen_s(&f, (styleDir_ + "\\fx.txt").c_str(), "r") != 0 || !f) return;
+    char line[160];
+    while (fgets(line, sizeof line, f)) {
+      int sp; char kind[32] = {0}; double a = 0, b = 0, c3 = 0;
+      if (line[0] != '#' && sscanf_s(line, "%d %31s %lf %lf %lf", &sp, kind, (unsigned)sizeof kind, &a, &b, &c3) >= 2 && sp >= 0) fx_[sp] = st2fx::Parse(kind, a, b, c3);
+    }
+    fclose(f);
+    Log(Fmt("fx: %zu speakers in %s\\fx.txt", fx_.size(), styleDir_.c_str()));
+  }
+  st2fx::Fx FxFor(int speaker) const { auto it = fx_.find(speaker); return it == fx_.end() ? st2fx::Fx{} : it->second; }
+  float GainFor(int speaker) const { auto it = gains_.find(speaker); return it == gains_.end() ? 1.f : it->second; }
+  bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::vector<float>* shortSt, std::string* err) {
     std::string base = styleDir_ + "\\" + std::to_string(speaker);
     if (!st2::LoadStyle(base + "_calm.bin", calm, err)) {
       if (speaker == 0 || !st2::LoadStyle(styleDir_ + "\\0_calm.bin", calm, err)) return false;  // unknown speaker: 0
@@ -437,13 +664,26 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     }
     std::string e2;
     if (!st2::LoadStyle(base + "_shout.bin", shout, &e2)) shout->clear();
+    if (!st2::LoadStyle(base + "_short.bin", shortSt, &e2)) shortSt->clear();  // 2026-11-30, optional
     return true;
   }
   std::atomic<ULONG> refs_{1};
   ISpObjectToken* token_ = nullptr;
   std::string modelPath_, styleDir_, voice_ = "en-us", model_, loadNote_;
+  std::map<int, float> gains_;  // speaker -> linear gain (gains.txt)
+  std::map<int, st2fx::Fx> fx_;  // speaker -> post-effect (fx.txt)
   int threads_ = 0;
   bool streaming_ = false;
+  bool direct_ = false;  // token DirectPlayback
+  // Direct playback for this call: ST2_DIRECT=1/0 forces it; else the token, and only in WoW (a file render must stay in SAPI).
+  bool DirectWanted() const {
+    const char* e = getenv("ST2_DIRECT");
+    if (e && *e) return *e == '1';
+    if (!direct_) return false;
+    char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    const char* b = strrchr(exe, '\\'); b = b ? b + 1 : exe;
+    return _strnicmp(b, "wow", 3) == 0;
+  }
   float shoutBlend_ = 0.f;
 };
 

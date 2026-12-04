@@ -12,8 +12,11 @@ voices-info.txt (committed; tools/Build-Installer.ps1 reads it) has one line per
     <group>/styles/<voice>/<N>_calm.bin    a voice's style files (1 KB per speaker and style), its model.txt (the
     <group>/styles/<voice>/model.txt       name of the model it speaks with) and espeak.txt (its espeak-ng voice):
     <group>/styles/<voice>/espeak.txt      small, so the setup holds them
+    <group>/<model>.interj                 (2026-11-30) empty marker: the model was trained with the interjection table
+                                           (short-word top-up); the engine looks for it beside the model. Small, held
+                                           by the setup, installed as models\\<model>.interj
 
-The setup installs them as install.ps1 expects: models\\<model>.onnx and styles\\<voice>\\<file> in
+The setup installs them as install.ps1 expects: models\\<model>.onnx (+ .interj) and styles\\<voice>\\<file> in
 C:\\Program Files\\StyleTTS2 Voices, one Windows voice per styles\\<voice> folder.
 
 VOICES is either that layout or install.ps1's (models\\ and styles\\, as st2sapi_build\\out): there, a voice's group is
@@ -23,8 +26,15 @@ ESPEAK below); voices-info.txt then describes DIR. Without --stage a voice witho
 
 'hf' reads installer/voices-source.json (repo, revision) unless given: the small files are downloaded to hash them
 (LFS files carry their SHA-256). Standard library only.
+
+installer/voices-version.txt (committed beside voices-info.txt) gets the version of this set of voices, yyyy.MM.dd.HHmm
+(UTC): the commit's date for 'hf', the time of the run for 'local'; kept as it was when the list of files is unchanged.
+The setup registers one more Windows voice, "Quest To Speech StyleTTS2 Voices <version>", as WoW tells addons only the
+voices' names; the addon (qts-addon-st2 tools/gen_st2_voices.py --version) is built with the version it was made for
+and tells players whose voices are older.
 """
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -37,6 +47,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INFO = ROOT / "installer" / "voices-info.txt"
+VERSION = ROOT / "installer" / "voices-version.txt"
 SOURCE = ROOT / "installer" / "voices-source.json"
 # espeak-ng voice of an accent group without an espeak.txt (by the start of the group's name; else en-us).
 ESPEAK = {"british": "en-gb-x-rp", "narrator": "en-gb-x-rp", "scottish": "en-gb-scotland", "caribbean": "en-029"}
@@ -44,7 +55,7 @@ MODEL_ENDINGS = (".front.onnx", ".gen.onnx", ".onnx")
 HEADER = """\
 # voices-info: every file of the voice models the setup installs, as published on Hugging Face.
 # Written by tools/voices-info.py ({source}); read by tools/Build-Installer.ps1. Do not edit by hand.
-# <sha256> <size> <path in the repository: <group>/<model>.onnx, <group>/styles/<voice>/<file>>
+# <sha256> <size> <path in the repository: <group>/<model>.onnx (+ .interj), <group>/styles/<voice>/<file>>
 """
 
 
@@ -96,9 +107,12 @@ def read_local(voices):
                 continue
             for f in fs:
                 files[f"{model}/{f.name}"] = f
+            interj = voices / "models" / f"{model}.interj"
+            if interj.is_file():
+                files[f"{model}/{interj.name}"] = interj
     else:  # the Hugging Face layout
         for g in sorted(p for p in voices.iterdir() if p.is_dir() and not p.name.startswith(".")):
-            for f in sorted(g.glob("*.onnx")):
+            for f in sorted(g.glob("*.onnx")) + sorted(g.glob("*.interj")):
                 files[f"{g.name}/{f.name}"] = f
             for f in sorted((g / "styles").glob("*/*")):
                 if f.is_file():
@@ -111,7 +125,8 @@ def check(paths, small_text):
     Returns the problems."""
     models = {model_name(p.split("/")[-1]) for p in paths if p.count("/") == 1 and model_name(p)}
     voices = sorted({tuple(p.split("/")[:3]) for p in paths if p.count("/") == 3})
-    problems = []
+    problems = [f"{p}: no {p[:-len('.interj')]}.onnx beside it" for p in paths
+                if p.count("/") == 1 and p.endswith(".interj") and model_name(p.split("/")[1][:-len(".interj")] + ".onnx") not in models]
     for group, _, voice in voices:
         base = f"{group}/styles/{voice}"
         if not any(p.endswith("_calm.bin") for p in paths if p.startswith(base + "/")):
@@ -128,9 +143,28 @@ def check(paths, small_text):
     return problems
 
 
-def write_info(entries, source):
-    """entries: {path: (sha256, size)}."""
+def version_from(timestamp):
+    """'2026-12-03T17:52:36.000Z' (or a datetime) -> '2026.12.03.1752'."""
+    if isinstance(timestamp, datetime.datetime):
+        timestamp = timestamp.strftime("%Y-%m-%dT%H:%M")
+    return f"{timestamp[0:4]}.{timestamp[5:7]}.{timestamp[8:10]}.{timestamp[11:13]}{timestamp[14:16]}"
+
+
+def listed(text):
+    """voices-info.txt's file lines, without its header."""
+    return [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+
+
+def write_info(entries, source, version):
+    """entries: {path: (sha256, size)}. version: this set's version, used only if the list of files changed."""
     lines = [f"{sha} {size} {path}" for path, (sha, size) in sorted(entries.items())]
+    old = listed(INFO.read_text(encoding="utf-8")) if INFO.exists() else None
+    kept = VERSION.read_text(encoding="utf-8").strip() if VERSION.exists() else ""
+    if old != lines or not kept:
+        VERSION.write_text(version + "\n", encoding="utf-8", newline="\n")
+        print(f"{VERSION.relative_to(ROOT)}: {version}" + (f" (was {kept})" if kept else ""))
+    else:
+        print(f"{VERSION.relative_to(ROOT)}: {kept} (the same files)")
     INFO.write_text(HEADER.format(source=source) + "\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     groups = sorted({p.split("/")[0] for p in entries})
     voices = sorted({p.split("/")[2] for p in entries if p.count("/") == 3})
@@ -181,7 +215,8 @@ def cmd_local(args):
     entries = {}
     for path, f in files.items():
         entries[path] = (sha256(f), f.stat().st_size)
-    write_info(entries, f"local {Path(args.stage or args.voices).name}")
+    write_info(entries, f"local {Path(args.stage or args.voices).name}",
+               version_from(datetime.datetime.now(datetime.timezone.utc)))
 
 
 def get(url):
@@ -206,7 +241,8 @@ def cmd_hf(args):
                 url = part[part.index("<") + 1: part.index(">")]
     files = {e["path"]: e for e in entries if e["type"] == "file"}
     wanted = {p: e for p, e in files.items()
-              if (p.count("/") == 1 and model_name(p.split("/")[1])) or (p.count("/") == 3 and p.split("/")[1] == "styles")}
+              if (p.count("/") == 1 and (model_name(p.split("/")[1]) or p.endswith(".interj")))
+              or (p.count("/") == 3 and p.split("/")[1] == "styles")}
     if not wanted:
         sys.exit(f"no <group>/<model>.onnx or <group>/styles/<voice>/ files in {repo} at {revision}")
     info, texts = {}, {}
@@ -221,7 +257,8 @@ def cmd_hf(args):
     problems = check(info, lambda p: texts.get(p))
     if problems:
         sys.exit(f"{repo} at {revision[:7]} is not usable:\n  " + "\n  ".join(problems))
-    write_info(info, f"hf {repo} at {revision}")
+    modified = json.loads(get(f"{api}/revision/{revision}")[0])["lastModified"]  # 2026-12-03T17:52:36.000Z
+    write_info(info, f"hf {repo} at {revision}", version_from(modified))
     if source.get("placeholder") or source["repo"] != repo:
         print(f"now set installer/voices-source.json: repo {repo!r}, placeholder false", file=sys.stderr)
 

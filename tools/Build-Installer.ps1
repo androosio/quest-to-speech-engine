@@ -5,8 +5,9 @@
 .DESCRIPTION
     Needs Inno Setup 6 (ISCC.exe) and the signed release package (-Engine: pkg\QuestToSpeechEngine as the release
     workflow packages it, or an unzipped QuestToSpeechEngine.zip). Reads installer\voices-info.txt (every voice file,
-    its SHA-256 and size; tools/voices-info.py writes it) and installer\voices-source.json (the Hugging Face repository),
-    and:
+    its SHA-256 and size; tools/voices-info.py writes it), installer\voices-version.txt (the voices' version, which
+    tools/voices-info.py writes too: the setup registers it as the voice "Quest To Speech StyleTTS2 Voices <version>",
+    by which the addon tells older voices) and installer\voices-source.json (the Hugging Face repository), and:
       - checks that Hugging Face has each model as listed (by SHA-256), at the repository's commit now (or the one
         voices-source.json pins): the setup downloads from that commit, so a model changed on Hugging Face later never
         reaches a setup built before (it would fail its hash check)
@@ -23,7 +24,7 @@
     the models Hugging Face does not have as listed are copied into <Out>\voices\, where the setup takes them from (it
     looks there for any model it needs); keep that folder beside the setup.
 
-    -Unsigned: an engine without engine.cer or signatures (a dev build), to test the build only: install.ps1 -Register
+    -Unsigned: an engine without engine.cer or signatures (a dev build), to test the build only: the setup
     refuses such an install. -NoCompile: everything but ISCC (writes installer\build\).
 
 .EXAMPLE
@@ -62,7 +63,7 @@ function Quote([string]$text) { '"' + $text.Replace('{', '{{').Replace('"', '""'
 # A model's name from its file: 'tauren_shared.front.onnx' -> 'tauren_shared'.
 function Get-ModelName([string]$file) { $file -replace '(\.front|\.gen)?\.onnx$', '' }
 
-# 1. The engine: the release package, signed with the kept certificate (whose public part, engine.cer, is in it).
+# 1. The engine: the release package, signed with its build's certificate (whose public part, engine.cer, is in it).
 $iscc = if ($NoCompile) { $null } else { Find-Iscc }
 foreach ($f in 'st2sapi.dll', 'libespeak-ng.dll', 'st2_onnxruntime.dll', 'espeak-ng-data') {
     if (-not (Test-Path (Join-Path $Engine $f))) {
@@ -70,13 +71,13 @@ foreach ($f in 'st2sapi.dll', 'libespeak-ng.dll', 'st2_onnxruntime.dll', 'espeak
     }
 }
 if ($Unsigned) {
-    Write-Warning 'unsigned (-Unsigned): a setup to test the build only; install.ps1 -Register refuses to register its install'
+    Write-Warning 'unsigned (-Unsigned): a setup to test the build only; it refuses to register its install'
 } else {
     $cer = Join-Path $Engine 'engine.cer'
     if (-not (Test-Path $cer)) { throw "no engine.cer in ${Engine}: not a signed release (tools\Sign-Release.ps1)" }
     $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cer
     # This PC need not trust the certificate (UnknownError: its root is not trusted here); the setup has the PCs it
-    # installs on trust it (install.ps1 -Register).
+    # installs on trust it (the setup, as install.ps1 -Register).
     foreach ($dll in 'st2sapi.dll', 'libespeak-ng.dll') {
         $sig = Get-AuthenticodeSignature (Join-Path $Engine $dll)
         if ($sig.Status -notin 'Valid', 'UnknownError' -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
@@ -93,13 +94,21 @@ $files = foreach ($line in Get-Content (Join-Path $Installer 'voices-info.txt'))
     if ($line -notmatch '^([0-9a-f]{64}) (\d+) (\S+)$') { throw "voices-info.txt: not '<sha256> <size> <path>': $line" }
     $hash, $size, $path = $Matches[1], [long]$Matches[2], $Matches[3]
     $p = $path.Split('/')
+    # Plain names only: a '..' or a drive letter here would make the setup write outside its folder.
+    if ($p | Where-Object { $_ -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$' }) { throw "voices-info.txt: not a plain path: $path" }
     if ($p.Count -eq 2 -and $p[1] -like '*.onnx') { $dest = "models\$($p[1])"; $model = $true }
+    elseif ($p.Count -eq 2 -and $p[1] -like '*.interj') { $dest = "models\$($p[1])"; $model = $false }  # small: the model's marker
     elseif ($p.Count -eq 4 -and $p[1] -eq 'styles') { $dest = "styles\$($p[2])\$($p[3])"; $model = $false }
-    else { throw "voices-info.txt: not <group>/<model>.onnx or <group>/styles/<voice>/<file>: $path" }
+    else { throw "voices-info.txt: not <group>/<model>.onnx, <group>/<model>.interj or <group>/styles/<voice>/<file>: $path" }
     [pscustomobject]@{ Hash = $hash; Size = $size; Path = $path; Group = $p[0]; Dest = $dest; Model = $model }
 }
 $groups = @($files | ForEach-Object Group | Select-Object -Unique)
 if (-not $groups) { throw 'voices-info.txt lists no files' }
+# The voices' version (yyyy.MM.dd.HHmm), for the addon: the setup registers it as one more voice.
+$versionFile = Join-Path $Installer 'voices-version.txt'
+if (-not (Test-Path $versionFile)) { throw "no $versionFile (tools/voices-info.py writes it with voices-info.txt)" }
+$VoicesVersion = (Get-Content $versionFile -TotalCount 1).Trim()
+if ($VoicesVersion -notmatch '^\d+(\.\d+)*$') { throw "$versionFile is not a version: '$VoicesVersion'" }
 
 # Where a file is in -Local: the Hugging Face layout, else install.ps1's.
 function Find-Local($file) {
@@ -212,7 +221,7 @@ if ($nowhere) {
 # 6. What the setup installs: voices.iss (numbers for its pages, and the small files) and voices-code.iss (every file,
 #    for its [Code]).
 $bytes = [long]($models | Measure-Object Size -Sum).Sum
-$voiceCount = @($files | Where-Object { -not $_.Model } | ForEach-Object { $_.Dest.Split('\')[1] } | Select-Object -Unique).Count
+$voiceCount = @($files | Where-Object { $_.Dest -like 'styles\*' } | ForEach-Object { $_.Dest.Split('\')[1] } | Select-Object -Unique).Count
 $iss = [Collections.Generic.List[string]]::new()
 $iss.Add('; Written by tools\Build-Installer.ps1 for this build: do not edit.')
 $iss.Add("#define Source `"$Source`"")
@@ -223,10 +232,17 @@ $iss.Add("#define VoiceCount `"$voiceCount`"")
 $iss.Add("#define ModelCount `"$($models.Count)`"")
 $iss.Add("#define DownloadSize `"$('{0:0.00}' -f ($bytes / 1GB)) GB`"")
 $iss.Add("#define DownloadBytes `"$bytes`"")
+$iss.Add("#define VoicesVersion `"$VoicesVersion`"")
 $iss.Add('')
 $iss.Add('[Files]')
+# voices-version.txt in the install folder too: install.ps1 -Register registers the version voice from it.
+[IO.File]::WriteAllText((Join-Path $Build 'voices-version.txt'), "$VoicesVersion`r`n")
+$iss.Add("Source: $(Quote (Join-Path $Build 'voices-version.txt')); DestDir: `"{app}`"; Flags: ignoreversion")
 foreach ($g in $included) {
     $iss.Add("Source: $(Quote (Join-Path $Build "voices\$g\styles\*")); DestDir: `"{app}\styles`"; Flags: ignoreversion recursesubdirs createallsubdirs")
+    if ($files | Where-Object { $_.Group -eq $g -and $_.Dest -like 'models\*.interj' }) {
+        $iss.Add("Source: $(Quote (Join-Path $Build "voices\$g\*.interj")); DestDir: `"{app}\models`"; Flags: ignoreversion")
+    }
 }
 [IO.File]::WriteAllLines((Join-Path $Build 'voices.iss'), $iss, (New-Object Text.UTF8Encoding $true))
 $code = [Collections.Generic.List[string]]::new()
@@ -244,6 +260,7 @@ $code.Add('end;')
 Write-Host ''
 Write-Host "voices: $($included.Count) of $($groups.Count) groups ($($included -join ', ')), $voiceCount voices, $($models.Count) models, $('{0:0.00}' -f ($bytes / 1GB)) GB"
 Write-Host "  from $Source at $Revision$(if ($Placeholder) { ' (PLACEHOLDER)' })"
+Write-Host "  version $VoicesVersion (the voice 'Quest To Speech StyleTTS2 Voices $VoicesVersion', for the addon)"
 if ($beside) { Write-Host "  from $voicesOut (beside the setup): $($beside.Path -join ', ')" -ForegroundColor Yellow }
 if ($NoCompile) { Write-Host "not compiled (-NoCompile): $Build"; return }
 $arguments = @('/Q', "/O$Out", "/DVersion=$Version", "/DEngine=$Engine", "/DBuild=$Build", "/DRepoRoot=$Root",

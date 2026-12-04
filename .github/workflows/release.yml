@@ -1,10 +1,14 @@
-# Builds the engine on Windows, signs it with the kept release certificate and publishes it as QuestToSpeechEngine.zip,
-# and the voices' setup (QuestToSpeechVoices-Setup.exe: that engine + the voices, models downloaded from Hugging Face).
-#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with both
+# Builds the engine on Windows, signs its DLLs with a certificate made for this build only (tools/Sign-Release.ps1: the
+# private key is deleted in the same step; there is no kept signing key and no signing secret) and publishes it as
+# QuestToSpeechEngine.zip, and the voices' setup (QuestToSpeechVoices-Setup.exe: that engine + the voices, models
+# downloaded from Hugging Face). The setup itself is not signed. With them, QuestToSpeechVoices-Linux.zip
+# (wine/Build-Wine.ps1): what runs that setup in WoW's Wine or Proton prefix, with SapiFix.
+#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with all three
 #   Run workflow (Actions tab)           -> the pre-release "Test build" (tag test-build), replaced on each run
-# Needs the secrets SIGNING_PFX_BASE64 and SIGNING_PFX_PASSWORD (tools/new-signing-cert.sh --set-secrets makes them).
+# Everything the build takes in is pinned: the actions by commit, the downloads (onnxruntime, espeak-ng, Inno Setup) by
+# SHA-256. To update one, change its version and its commit or hash together.
 # The zip holds the engine only (no voices): unzip it, put voice packs in styles\ and models\, run install.ps1 as admin.
-# The setup's voices: installer/voices-info.txt and installer/voices-source.json (while that is a placeholder, the
+# The setup's voices: installer/voices-info.txt, voices-version.txt and voices-source.json (while that is a placeholder, the
 # setup has no voices: tools/Build-Installer.ps1 only warns).
 name: Release
 
@@ -26,12 +30,15 @@ env:
   ORT_SHA256: a9150bc2992cbbb6722070da9910e1ffa989a8bfc67bdd5bb8e745ca755641db
   ESPEAK_VERSION: '1.52.0'
   ESPEAK_SHA256: 7f673c709ea5dd579d3b5ebb98688cc575328a6ab7438d2bc405b88cedaeafb9
+  # https://github.com/jrsoftware/issrc/releases (tag is-6_7_4)
+  INNO_VERSION: '6.7.4'
+  INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Version
         run: |
@@ -43,11 +50,7 @@ jobs:
       - name: Fetch onnxruntime and espeak-ng
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          function Get-Pinned([string]$url, [string]$file, [string]$sha) {
-              Invoke-WebRequest $url -OutFile $file -UseBasicParsing
-              $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
-              if ($got -ne $sha) { throw "${file}: SHA-256 $got, expected $sha" }
-          }
+          . tools\Get-Pinned.ps1
           New-Item deps -ItemType Directory -Force | Out-Null
           Get-Pinned "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/$env:ORT_VERSION" deps\ort.zip $env:ORT_SHA256
           Expand-Archive deps\ort.zip deps\ort
@@ -75,15 +78,8 @@ jobs:
           $out
           Remove-Item out\st2say.exe  # the test CLI: not shipped (nor signed)
 
-      - name: Sign
-        env:
-          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
-          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
-        run: |
-          if (-not $env:SIGNING_PFX_BASE64) { throw 'the secret SIGNING_PFX_BASE64 is not set: run tools/new-signing-cert.sh --set-secrets' }
-          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
-          try { & tools\Sign-Release.ps1 -Pfx $pfx -Dir out } finally { Remove-Item $pfx -ErrorAction SilentlyContinue }
+      - name: Sign (a certificate for this build only; its key is deleted)
+        run: '& tools\Sign-Release.ps1 -Dir out -Version $env:VERSION'
 
       - name: Package
         run: |
@@ -101,20 +97,22 @@ jobs:
           if ($code -ne 0) { throw "7z failed ($code)" }
           Get-Item QuestToSpeechEngine.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
-      - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
+      - name: Install Inno Setup (pinned)
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          . tools\Get-Pinned.ps1
+          $tag = 'is-' + ($env:INNO_VERSION -replace '\.', '_')
+          Get-Pinned "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$env:INNO_VERSION.exe" deps\innosetup.exe $env:INNO_SHA256
+          $p = Start-Process deps\innosetup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the Inno Setup installer failed ($($p.ExitCode))" }
 
       - name: Build the setup
         run: '& tools\Build-Installer.ps1 -Engine pkg\QuestToSpeechEngine -Version $env:VERSION -Out setup'
 
-      - name: Sign the setup
-        env:
-          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
-          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+      - name: Build the Linux zip (runs the setup under Wine and Proton, with SapiFix)
         run: |
-          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
-          try { & tools\Sign-Release.ps1 -Pfx $pfx -Dir setup -Setup } finally { Remove-Item $pfx -ErrorAction SilentlyContinue }
+          & wine\Build-Wine.ps1 -Out linux
+          Get-Item linux\QuestToSpeechVoices-Linux.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
       - name: Publish the test build
         if: github.ref_type != 'tag'
@@ -125,7 +123,8 @@ jobs:
           # GitHub's API fails now and then (HTTP 500): each attempt starts over, up to 4 times.
           for attempt in 1 2 3 4; do
             gh release delete test-build --cleanup-tag --yes 2>/dev/null || true
-            if gh release create test-build QuestToSpeechEngine.zip setup/QuestToSpeechVoices-Setup.exe --prerelease \
+            if gh release create test-build QuestToSpeechEngine.zip setup/QuestToSpeechVoices-Setup.exe \
+                linux/QuestToSpeechVoices-Linux.zip --prerelease \
                 --target "$GITHUB_SHA" --title "Test build (${GITHUB_SHA::7})" \
                 --notes "Built from ${GITHUB_SHA::7} by a manual run of the release workflow. Replaced by the next one; not a release."; then
               exit 0
@@ -136,9 +135,10 @@ jobs:
 
       - name: Publish the release
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
         with:
           files: |
             QuestToSpeechEngine.zip
             setup/QuestToSpeechVoices-Setup.exe
+            linux/QuestToSpeechVoices-Linux.zip
           generate_release_notes: true

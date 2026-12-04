@@ -9,10 +9,14 @@ Installs (or removes) the StyleTTS2 SAPI voices for testing. Run from an ADMIN P
 Copies out\ (or, from a release zip, the folder this script is in: engine DLL, onnxruntime, espeak-ng, model.onnx,
 models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
 registers the COM engine and one SAPI voice per styles\<model> folder (styles\<model>\model.txt = a shared group model): "StyleTTS2 <Model>" (token
-QuestToSpeech_st2_<model>). The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
+QuestToSpeech_st2_<model>), and, from voices-version.txt beside the voices (the setup installs one; tools/voices-info.py
+writes installer/voices-version.txt), one more: "Quest To Speech StyleTTS2 Voices <version>" (token
+QuestToSpeech_st2_version), by which the addon tells older voices. The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
 code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
 
-The setup (installer/QuestToSpeechVoices.iss) installs the files itself, then runs this script to do the rest:
+The setup (installer/QuestToSpeechVoices.iss) no longer runs this script: it does what -Register does in its own code,
+so it needs no PowerShell and also installs under Wine. Keep the two in step (the token values, the certificate stores).
+-Register and -Unregister still work by hand:
   install.ps1 -Register    # no copying: trust engine.cer (required), check the signatures, register the engine and
                            # one voice per styles\<model> folder already in -App (all voices removed first, so the
                            # tokens always match the folders)
@@ -21,10 +25,15 @@ The setup (installer/QuestToSpeechVoices.iss) installs the files itself, then ru
 #>
 # -MaxModels: models the engine keeps loaded at once in a process (least recently used unloaded first; 0 = unlimited).
 #   Default (-1, not written to the tokens): auto, a tenth of the PC's RAM / ~200 MB per model, at least 2 (16 GB -> 8).
+# -DirectPlayback (default 1 since 2026-12-01, owner; -DirectPlayback 0 turns it off): in WoW the engine plays its own 24 kHz audio on the default Windows output and gives WoW silence
+#   of the same length (WoW asks SAPI for 16 kHz, which caps voices at 8 kHz). WoW's master volume/mute and sound device don't apply.
 # -IdleMinutes: unload a model unused for this long (0 = never). Each loaded c5 model is ~195 MB in WoW; a reload ~0.55 s.
-param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15,
+param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
       [switch]$Register, [switch]$Unregister, [string]$App = 'C:\Program Files\StyleTTS2 Voices', [string]$LogFile)
 $ErrorActionPreference = 'Stop'
+# Started from a PowerShell 7 window, Windows PowerShell inherits its module path, loads the wrong security module and
+# has no Cert: drive: its own modules only.
+if ($PSVersionTable.PSVersion.Major -le 5) { $env:PSModulePath = "$PSHOME\Modules;$env:ProgramFiles\WindowsPowerShell\Modules" }
 # Run by the setup (-LogFile): the error goes in the log and the exit code is 1; run by hand, errors show as usual.
 if ($LogFile) { Start-Transcript -Path $LogFile -Force | Out-Null }
 trap { if ($LogFile) { Write-Host "ERROR: $_"; Stop-Transcript | Out-Null; exit 1 } else { break } }
@@ -75,14 +84,17 @@ if (Test-Path $ClsKey) { Remove-Item $ClsKey -Recurse -Force }
 $CertSubject = 'CN=StyleTTS2 Voices test engine (local, this PC only)'
 function Remove-OurCertificates {
     foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher', 'Cert:\CurrentUser\My') {
-        Get-ChildItem $store | Where-Object { $_.Subject -eq $CertSubject } | ForEach-Object {
+        # Windows stores the subject quoted (it has a comma): CN="StyleTTS2 ...", so -eq never matched and each dev install
+        # left its certificate behind. Match the name inside it instead.
+        Get-ChildItem $store | Where-Object { $_.Subject -like "*$($CertSubject.Substring(3))*" } | ForEach-Object {
             Remove-Item $_.PSPath -DeleteKey -ErrorAction SilentlyContinue
             if (Test-Path $_.PSPath) { Remove-Item $_.PSPath }
         }
     }
 }
-# A release build is signed with the kept release certificate, whose public part ships beside it as engine.cer
-# (tools/Sign-Release.ps1): the install trusts that one instead of making its own.
+# A release build is signed with a certificate made for that build only, its private key deleted in the build
+# (tools/Sign-Release.ps1: there is no kept signing key). Its public part ships beside it as engine.cer: the install
+# trusts that one instead of making its own.
 function Remove-ReleaseCertificate {
     $cer = Join-Path $App 'engine.cer'
     if (-not (Test-Path $cer)) { return }
@@ -103,13 +115,15 @@ if ($Remove -or $Unregister) {
 if (-not (Test-Path (Join-Path $Src 'st2sapi.dll'))) { throw "no build at $Src" }
 $releaseCer = Join-Path $Src 'engine.cer'
 if ($Register) {
-    # The setup has put the files in place: a setup only ever installs a release, signed with the kept certificate.
+    # The setup has put the files in place: a setup only ever installs a release, signed with its build's certificate.
     if (-not (Test-Path $releaseCer)) { throw "no engine.cer in ${App}: -Register is for a release (signed) install" }
 } else {
     New-Item -ItemType Directory -Force $App | Out-Null
     Remove-ReleaseCertificate  # the previous install's, if any (a dev build replacing a release, or a new certificate)
     Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav'
     if (-not (Test-Path $releaseCer)) { Remove-Item (Join-Path $App 'engine.cer') -ErrorAction SilentlyContinue }
+    # No version beside these voices: none from an earlier install either (it would be another set's).
+    if (-not (Test-Path (Join-Path $Src 'voices-version.txt'))) { Remove-Item (Join-Path $App 'voices-version.txt') -ErrorAction SilentlyContinue }
 }
 
 # WoW only loads signed voice engines (and signed DLLs they load: libespeak-ng.dll; onnxruntime is Microsoft's).
@@ -148,8 +162,9 @@ Set-ItemProperty $ClsKey '(default)' 'StyleTTS2 SAPI engine'
 Set-ItemProperty "$ClsKey\InprocServer32" '(default)' $dll
 Set-ItemProperty "$ClsKey\InprocServer32" 'ThreadingModel' 'Both'
 
-foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction SilentlyContinue) {
-    $m = $d.Name; $name = "StyleTTS2 $(Pretty $m)"; $key = "$Tokens\QuestToSpeech_st2_$m"
+# One SAPI voice, the token QuestToSpeech_st2_<Token> named Name, speaking with the styles\<model> folder $d.
+function Register-Voice([string]$Token, [string]$name, $d) {
+    $m = $d.Name; $key = "$Tokens\QuestToSpeech_st2_$Token"
     $gender = if ($m -like '*_female') { 'Female' } else { 'Male' }
     New-Item -Path "$key\Attributes" -Force | Out-Null
     Set-ItemProperty $key '(default)' $name
@@ -173,12 +188,25 @@ foreach ($d in Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction S
     New-ItemProperty $key 'ShoutBlend' -Value $ShoutBlend -PropertyType DWord -Force | Out-Null
     if ($MaxModels -ge 0) { New-ItemProperty $key 'MaxModels' -Value $MaxModels -PropertyType DWord -Force | Out-Null }
     New-ItemProperty $key 'IdleMinutes' -Value $IdleMinutes -PropertyType DWord -Force | Out-Null
+    New-ItemProperty $key 'DirectPlayback' -Value $DirectPlayback -PropertyType DWord -Force | Out-Null
     Set-ItemProperty "$key\Attributes" 'Name' $name
     Set-ItemProperty "$key\Attributes" 'Gender' $gender
     Set-ItemProperty "$key\Attributes" 'Age' 'Adult'
     Set-ItemProperty "$key\Attributes" 'Language' '409'
     Set-ItemProperty "$key\Attributes" 'Vendor' 'StyleTTS2 test'
     Write-Host "registered $name"
+}
+$voiceDirs = @(Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction SilentlyContinue)
+foreach ($d in $voiceDirs) { Register-Voice $d.Name "StyleTTS2 $(Pretty $d.Name)" $d }
+# The voices' version as one more voice, as the setup registers it: WoW tells addons only the voices' names, and the addon
+# tells older voices by it. It speaks as the first voice, should anyone pick it.
+$versionFile = Join-Path $App 'voices-version.txt'
+if ($voiceDirs -and (Test-Path $versionFile)) {
+    $version = (Get-Content $versionFile -First 1).Trim()
+    if ($version -notmatch '^\d+(\.\d+)*$') { throw "$versionFile is not a version: '$version'" }
+    Register-Voice 'version' "Quest To Speech StyleTTS2 Voices $version" $voiceDirs[0]
+} elseif ($voiceDirs) {
+    Write-Warning "no voices-version.txt in ${App}: the addon will report these voices as older (copy installer\voices-version.txt beside them)"
 }
 if (-not (Get-ChildItem (Join-Path $App 'styles') -Directory -ErrorAction SilentlyContinue)) {
     Write-Warning "no voices in $App\styles: the engine is installed, but there is nothing to speak with yet"

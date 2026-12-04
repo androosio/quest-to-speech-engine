@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include "st2core.h"
+#include "st2fx.h"
 
 static void WriteWav(const std::string& path, const std::vector<float>& pcm) {
   std::ofstream f(path, std::ios::binary);
@@ -80,7 +81,7 @@ int main(int argc, char** argv) {
   if (argc >= 4 && !strcmp(argv[1], "--phonemes")) {
     if (!st2::InitEspeak(argv[2], &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     for (const auto& s : st2::SplitSentences(argv[3])) {
-      std::string p = st2::Phonemize(s);
+      std::string p = st2::Phonemize(s, getenv("ST2_VOICE") ? getenv("ST2_VOICE") : "en-us", getenv("ST2_INTERJ") != nullptr);
       printf("%s\n", p.c_str());
       for (auto id : st2::Tokenize(p)) printf("%lld ", (long long)id);
       printf("\n");
@@ -99,8 +100,14 @@ int main(int argc, char** argv) {
   if (!eng) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
   printf("device: %s\n", note.c_str());
   double load = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::vector<float> style, all, pcm;
+  std::vector<float> style, shortSt, all, pcm;
   if (!st2::LoadStyle(argv[3], &style, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  // ST2_SHORT=<N>_short.bin (2026-11-30): as the SAPI engine, a lone short sentence on an Interj model gets this style.
+  if (getenv("ST2_SHORT") && !st2::LoadStyle(getenv("ST2_SHORT"), &shortSt, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  // ST2_FX="cyborg 0.75 110" | "suboct" | "ghost [wet]" (2026-12-03): the per-voice post-effect, per sentence with the tail carried
+  // into the next one, as the SAPI engine does (st2fx.h).
+  st2fx::Fx fx; st2fx::FxTail tail;
+  if (const char* e = getenv("ST2_FX")) { char k[32] = {0}; double fa = 0, fb = 0, fc = 0; if (sscanf(e, "%31s %lf %lf %lf", k, &fa, &fb, &fc) >= 1) fx = st2fx::Parse(k, fa, fb, fc); }
   double syn = 0, first = -1;
   std::vector<std::string> sents = st2::SplitSentences(argv[5]);
   for (size_t si = 0; si < sents.size(); si++) {
@@ -108,17 +115,21 @@ int main(int argc, char** argv) {
     auto a = std::chrono::steady_clock::now();
     double firstChunk = -1; pcm.clear();
     double hold = 0;
-    bool ok = eng->Synthesize(s, style, 1.0f, [&](const float* x, size_t n, double h) {
+    const bool useShort = !shortSt.empty() && eng->Interj() && st2::LoneShort(s);
+    bool ok = eng->Synthesize(s, useShort ? shortSt : style, getenv("ST2_SPEED") ? (float)atof(getenv("ST2_SPEED")) : 1.0f, [&](const float* x, size_t n, double h) {
       if (firstChunk < 0) { firstChunk = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); hold = h; }
-      pcm.insert(pcm.end(), x, x + n); return true; }, &err, argc > 7 ? argv[7] : "en-us", getenv("ST2_TRIM") != nullptr && first < 0);
+      pcm.insert(pcm.end(), x, x + n); return true; }, &err, argc > 7 ? argv[7] : "en-us", getenv("ST2_TRIM") != nullptr && first < 0, useShort);
     if (!ok) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     double dt = firstChunk + hold;  // time to first audio incl. the anti-gap hold (= whole sentence when not streaming)
     if (first < 0) first = dt;
     if (getenv("ST2_PER_SENTENCE")) printf("  first audio %5.2fs (front %.2fs, hold %.2fs)  %3zu chars  %4.1fs audio  %s\n", dt, eng->LastFrontSec(), hold, s.size(), pcm.size() / (double)st2::kSampleRate, s.c_str());
     syn += dt;
+    if (fx.Any()) { st2fx::Fx pf = fx; pf.shout = st2fx::EndsInBang(s); pcm = tail.Process(pf, pcm, st2::kSampleRate); auto pause = tail.Process({}, std::vector<float>(st2::kSampleRate / 8, 0.f), st2::kSampleRate);
+      all.insert(all.end(), pcm.begin(), pcm.end()); all.insert(all.end(), pause.begin(), pause.end()); continue; }
     all.insert(all.end(), pcm.begin(), pcm.end());
     all.insert(all.end(), st2::kSampleRate / 8, 0.f);  // short pause between sentences
   }
+  if (fx.Any()) { auto t = tail.Flush(); all.insert(all.end(), t.begin(), t.end()); }
   WriteWav(argv[4], all);
   if (getenv("ST2_PROFILE")) printf("profile %s\n", eng->EndProfiling().c_str());
   double audio = all.size() / (double)st2::kSampleRate;

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <condition_variable>
+#include <regex>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -140,7 +141,24 @@ static std::string PhonemizeChunk(const std::string& text) {
   return out;
 }
 
-std::string Phonemize(const std::string& utf8Text, const std::string& voice) {
+// Interjections espeak spells out as letter names ("Hm" -> "aitch-em"): fixed IPA instead, matched on whole words,
+// case-insensitive, first pattern wins. MUST equal styletts2/interj.py TABLE (parity: styletts2/interj_parity.py).
+static const char* InterjIpa(const std::string& w) {
+  static const std::vector<std::pair<std::regex, const char*>> table = [] {
+    const auto f = std::regex::icase | std::regex::ECMAScript;
+    return std::vector<std::pair<std::regex, const char*>>{
+      {std::regex("hmph", f), u8"h\u02c8m\u0329\u02d0f"}, {std::regex("hr+m+", f), u8"h\u02c8\u0279\u0329m"},
+      {std::regex("m+h+m+", f), u8"m\u0329h\u02c8m\u0329\u02d0"}, {std::regex("h+m+", f), u8"h\u02c8m\u0329\u02d0"},
+      {std::regex("mm+", f), u8"\u02c8m\u0329\u02d0"}, {std::regex("grr+", f), u8"\u0261\u02c8\u0279\u0329\u02d0"},
+      {std::regex("shh+", f), u8"\u02c8\u0283\u02d0"}, {std::regex("pff+t*", f), u8"p\u02c8f\u02d0t"}};
+  }();
+  if (w.size() > 16) return nullptr;
+  for (const auto& e : table) if (std::regex_match(w, e.first)) return e.second;
+  return nullptr;
+}
+static bool IsWordChar(char32_t c) { return c >= 0x80 || c == U'_' || (c < 0x80 && std::isalnum((int)c)); }  // Python \w
+
+std::string Phonemize(const std::string& utf8Text, const std::string& voice, bool interj) {
   std::lock_guard<std::mutex> lk(g_espeakMutex);
   if (!g_t2p) return {};
   if (voice != g_voice) { if (g_setv(voice.c_str()) != 0) g_setv("en-us"); g_voice = voice; }  // per-voice accent (en-029, en-gb-scotland...)
@@ -158,12 +176,36 @@ std::string Phonemize(const std::string& utf8Text, const std::string& voice) {
     if (t.find_first_not_of(' ') == std::string::npos) return;
     for (char32_t c : Decode(PhonemizeChunk(t))) res.push_back(c);
   };
-  for (char32_t c : in) {
+  for (size_t i = 0; i < in.size(); i++) {
+    char32_t c = in[i];
+    if (interj && IsWordChar(c) && (i == 0 || !IsWordChar(in[i - 1]))) {  // start of a word: an interjection?
+      size_t j = i; while (j < in.size() && IsWordChar(in[j])) j++;
+      std::string w = Encode(std::vector<char32_t>(in.begin() + i, in.begin() + j));
+      if (const char* ipa = InterjIpa(w)) {
+        flush();
+        res.push_back(U' '); for (char32_t x : Decode(ipa)) res.push_back(x); res.push_back(U' ');
+        i = j - 1; continue;
+      }
+    }
+    // 2026-12-03 (owner in game: "10,000 years" was read "ten, zero zero zero"): a comma between digit groups ("10,000", "1,250,000")
+    // and a point between digits ("3.5") are part of the number, not punctuation: they stay in the chunk, so espeak reads "ten thousand",
+    // "three point five". Only a comma followed by exactly three digits counts as a thousands separator ("1, 2, 3" still splits).
+    auto dig = [&](size_t k) { return k < in.size() && in[k] >= U'0' && in[k] <= U'9'; };
+    if ((c == U',' || c == U'.') && i > 0 && dig(i - 1) && dig(i + 1) &&
+        (c == U'.' || (dig(i + 2) && dig(i + 3) && !dig(i + 4)))) {
+      if (c == U'.') chunk.push_back(c);  // the thousands comma is dropped: espeak reads "10000" as ten thousand
+      continue;
+    }
     if (kPunct.find(c) != std::u32string::npos) {
       flush();
       while (!res.empty() && res.back() == U' ') res.pop_back();
+      // 2026-11-29: as nltk's word_tokenize in training: a run of 2+ dots ("...") is ONE token (was ". . ."), and "…" stays
+      // attached to the word before it ("ˈoʊ…"). Every ellipsis reached the models as tokens they never saw in training.
+      if (c == U'…') { res.push_back(c); res.push_back(U' '); continue; }
       if (!res.empty()) res.push_back(U' ');
-      res.push_back(c); res.push_back(U' ');
+      res.push_back(c);
+      if (c == U'.') while (i + 1 < in.size() && in[i + 1] == U'.') { res.push_back(U'.'); i++; }
+      res.push_back(U' ');
     } else chunk.push_back(c);
   }
   flush();
@@ -201,6 +243,22 @@ std::vector<int64_t> Tokenize(const std::string& phonemes) {
   return ids;
 }
 
+static const int kMinSentenceLetters = 8;  // ASCII letters and digits
+// 2026-11-30: the speaker's short style is used ONLY for a line made of nothing but bare interjections the model says well
+// alone (SpokenBare: "Hmm?", "Huh?", "Ugh."). It was used for every lone line up to 6 words, but the owner's blind tests on the
+// top-up models (topup_ab / topup_abc pages) found it duller with artifacts at the end on real words and phrases: the calm
+// style is as good on single words and much better on 2-3 word lines. PLAN.md 2026-11-30 (option 1).
+static bool SpokenBare(const std::string& s);
+bool LoneShort(const std::string& s) {
+  return std::any_of(s.begin(), s.end(), [](unsigned char ch) { return std::isalpha(ch); }) && SpokenBare(s);
+}
+
+static bool BareInterjectionsOnly(const std::string& s);
+// 2026-12-03 (owner: 'a sentence ending in "!" is not paused like a period ... it should keep shout style though. for example
+// "Hello! can you help?"'): a sentence is a piece of its own from 2 letters on (was 8), unless it is bare interjections only.
+// The v2 models were trained on short lines and every lone short sentence tested came out at a normal length (0.3-0.9 s);
+// the old v1 models take short ones through SynthesizeShort. So "Hello!" gets its own pause and the shout blend.
+static const int kJoinLetters = 2;
 std::vector<std::string> SplitSentences(const std::string& text) {
   std::vector<char32_t> t = Decode(text), cur;
   std::vector<std::string> out;
@@ -217,12 +275,43 @@ std::vector<std::string> SplitSentences(const std::string& text) {
     else if (cur.size() > 300 && (t[i] == U',' || t[i] == U';')) push();  // very long sentence: split at a comma
   }
   push();
-  return out;
+  // A sentence of fewer than kJoinLetters letters, or of bare interjections only ("Hmm.", "Eh?"), is never synthesised alone:
+  // it joins the sentence after it (the last one joins the one before). (Up to 2026-12-03 every sentence under 8 letters
+  // joined: the v1 models garbled a lone "Eh?" into seconds of noise.) The addon cuts its pieces by this same rule
+  // (Text.Sentences), so each piece is one cache key.
+  auto letters = [](const std::string& s) { int n = 0; for (unsigned char c : s) n += std::isalnum(c) ? 1 : 0; return n; };
+  std::vector<std::string> merged;
+  std::string acc;
+  for (auto& s : out) {
+    acc = acc.empty() ? s : acc + " " + s;
+    if (letters(acc) >= kJoinLetters && !BareInterjectionsOnly(acc)) { merged.push_back(acc); acc.clear(); }
+  }
+  if (!acc.empty()) { if (merged.empty()) merged.push_back(acc); else merged.back() += " " + acc; }
+  return merged;
 }
 
 
+// Paths are UTF-8 (the voice token's values; %LOCALAPPDATA% read as UTF-16): on Windows files are opened by their UTF-16
+// name, so a non-ASCII Windows user name or install folder works (2026-12-03: the ANSI name was converted as UTF-8,
+// which pointed the cache at a folder that does not exist).
+#ifdef _WIN32
+static std::wstring Wide(const std::string& s) {
+  std::wstring w(s.size(), L' ');
+  w.resize(MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], (int)w.size()));
+  return w;
+}
+static std::string Narrow(const std::wstring& w) {
+  std::string s(w.size() * 3, ' ');
+  s.resize(WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], (int)s.size(), nullptr, nullptr));
+  return s;
+}
+static std::ifstream OpenIn(const std::string& path, std::ios::openmode mode) { return std::ifstream(Wide(path), mode); }
+#else
+static std::ifstream OpenIn(const std::string& path, std::ios::openmode mode) { return std::ifstream(path, mode); }
+#endif
+
 bool LoadStyle(const std::string& path, std::vector<float>* style, std::string* err) {
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f = OpenIn(path, std::ios::binary);
   if (!f) { *err = "cannot open style " + path; return false; }
   style->assign(kStyleDim, 0.f);
   f.read(reinterpret_cast<char*>(style->data()), kStyleDim * sizeof(float));
@@ -231,28 +320,47 @@ bool LoadStyle(const std::string& path, std::vector<float>* style, std::string* 
 }
 
 // ---- ONNX engine ----
-static bool FileExists(const std::string& p) { std::ifstream f(p, std::ios::binary); return (bool)f; }
-#ifdef _WIN32
-static std::wstring Wide(const std::string& s) {
-  std::wstring w(s.size(), L' ');
-  w.resize(MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], (int)w.size()));
-  return w;
-}
-#endif
+static bool FileExists(const std::string& p) { std::ifstream f = OpenIn(p, std::ios::binary); return (bool)f; }
 static std::string OptimizedCachePath(const std::string& model) {
   std::string dir;
 #ifdef _WIN32
-  char buf[MAX_PATH]; DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+  wchar_t buf[MAX_PATH]; DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
   if (!n || n >= MAX_PATH) return {};
-  dir = std::string(buf) + "\\StyleTTS2 Voices";
-  CreateDirectoryA(dir.c_str(), nullptr);
+  dir = Narrow(buf) + "\\StyleTTS2 Voices";
+  CreateDirectoryW(Wide(dir).c_str(), nullptr);
   WIN32_FILE_ATTRIBUTE_DATA fa;
-  if (!GetFileAttributesExA(model.c_str(), GetFileExInfoStandard, &fa)) return {};
+  if (!GetFileAttributesExW(Wide(model).c_str(), GetFileExInfoStandard, &fa)) return {};
   unsigned long long key = ((unsigned long long)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) ^ ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime);
   std::string base = model.substr(model.find_last_of("\\/") + 1);
   return dir + "\\" + base + "." + std::to_string(key) + ".ort";
 #else
   (void)model; (void)dir; return {};
+#endif
+}
+
+// 2026-12-03: a model's cache is named after its size and time, so every update of a model left the old cache behind
+// (~200 MB each: 12 GB on the dev PC). Each time a model is loaded, its other caches go: every
+// <model file>.<digits>.ort in the folder but `cache` itself. One still being read by another process stays (the
+// delete fails) and goes the next time. Two different copies of a same-named model (a dev build beside an install)
+// replace each other's cache: each then optimises again when it loads (~1 s).
+static void DeleteOldCaches(const std::string& cache) {
+#ifdef _WIN32
+  size_t slash = cache.find_last_of('\\'), keyDot = cache.rfind('.', cache.size() - 5);  // the '.' before <key>.ort
+  if (slash == std::string::npos || keyDot == std::string::npos || keyDot < slash) return;
+  const std::string dir = cache.substr(0, slash + 1), stem = cache.substr(slash + 1, keyDot - slash);  // "<model file>."
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(Wide(dir + stem + "*.ort").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    const std::string name = Narrow(fd.cFileName);
+    if (name.size() <= stem.size() + 4 || _strnicmp(name.c_str(), stem.c_str(), stem.size()) != 0) continue;
+    const std::string key = name.substr(stem.size(), name.size() - stem.size() - 4);
+    if (key.find_first_not_of("0123456789") != std::string::npos) continue;  // "x.onnx." must not take "x.onnx.old.1.ort"
+    if (_stricmp((dir + name).c_str(), cache.c_str()) != 0) DeleteFileW(Wide(dir + name).c_str());
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+#else
+  (void)cache;
 #endif
 }
 
@@ -286,8 +394,9 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
 #endif
   }
   std::string cache = OptimizedCachePath(path);
+  if (!cache.empty()) DeleteOldCaches(cache);  // on every load, not only when a new cache is written: old ones are there already
   if (!cache.empty() && FileExists(cache)) {
-    std::ifstream f(cache, std::ios::binary | std::ios::ate);
+    std::ifstream f = OpenIn(cache, std::ios::binary | std::ios::ate);
     bytes->resize((size_t)f.tellg()); f.seekg(0); f.read(bytes->data(), (std::streamsize)bytes->size());
     so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
     so.AddConfigEntry("session.use_ort_model_bytes_directly", "1");
@@ -327,6 +436,7 @@ static Ort::Env& GlobalEnv(int threads) {
 }
 
 bool Engine::Load(const std::string& modelPath, int threads, std::string* err, std::string* note, bool allowStreaming) {
+  interj_ = getenv("ST2_INTERJ") != nullptr || FileExists(WithSuffix(modelPath, ".interj"));
   try {
     impl_ = std::make_unique<Impl>();
     Ort::Env& env = GlobalEnv(threads);
@@ -401,7 +511,8 @@ static size_t SpeechStart(const float* p, size_t n) {
 // 50-sample end trim. Needs the graph's "dur" output (per-token durations in frames of 600 samples, export_onnx.py).
 // Returns false (keep the old trim) when the last token is not one of .!?,;:… (the Python test is on the phoneme
 // string's last character; Tokenize keeps all of these, so testing the last token id is the same).
-struct EndCut { int64_t keep = 0, total = 0; };  // keep the first `keep` of `total` duration frames
+static constexpr int64_t kFinalPauseKeep = 2;  // duration frames of 600 samples = 50 ms
+struct EndCut { int64_t keep = 0, total = 0, pause = 0; };  // keep the first `keep` of `total` duration frames
 static bool FindEndCut(const std::vector<int64_t>& ids, const int64_t* dur, size_t T, EndCut* c) {
   static const std::vector<int64_t> punct = [] {
     std::vector<int64_t> v;
@@ -412,7 +523,12 @@ static bool FindEndCut(const std::vector<int64_t>& ids, const int64_t* dur, size
   int64_t sum = 0;
   for (size_t i = 0; i + 1 < T; i++) sum += dur[i];
   int64_t k = std::min<int64_t>(2, std::max<int64_t>(0, dur[T - 2] - 1));
-  c->keep = sum - k; c->total = sum + dur[T - 1];
+  // 2026-11-30: the pause before the final punctuation is 13-20 frames (0.33-0.5 s) and the models breathe in it (owner: "a short
+  // breath sound at the end"); keep only kFinalPauseKeep frames (50 ms) of it, owner's pick on the pause page ("sounds the best
+  // across the board"). Only when that token IS the pause (a space), so a word is never clipped.
+  static const int64_t space = Symbols().at(U' ');
+  if (ids[T - 2] == space) k = std::max<int64_t>(k, dur[T - 2] - kFinalPauseKeep);
+  c->keep = sum - k; c->total = sum + dur[T - 1]; c->pause = dur[T - 2];
   return c->keep > 0 && c->total > 0;
 }
 
@@ -439,11 +555,16 @@ bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>&
   const float* w = out[0].GetTensorData<float>();
   size_t n = out[0].GetTensorTypeAndShapeInfo().GetElementCount();
   EndCut ec;  // 2026-11-28: drop the final punctuation token's frames (the end-of-sentence pop), see FindEndCut
+  // ST2_NO_ENDCUT=1 (tests, 2026-11-30): no end cut; prints where it would have cut ("endcut_keep <samples after the lead trim>").
+  const bool noCut = getenv("ST2_NO_ENDCUT") != nullptr;
+  size_t nCut = 0;
   if (hasDur_ && FindEndCut(ids, out[1].GetTensorData<int64_t>(), out[1].GetTensorTypeAndShapeInfo().GetElementCount(), &ec))
-    n = std::min(n, (size_t)ec.keep * (n / (size_t)ec.total));  // samples per duration frame = len // sum(dur), as Python
+    nCut = std::min(n, (size_t)ec.keep * (n / (size_t)ec.total));  // samples per duration frame = len // sum(dur), as Python
+  if (nCut && !noCut) n = nCut;
   else if (n > kEndTrim) n -= kEndTrim;
   size_t s0 = trimLead ? SpeechStart(w, n) : 0;
   if (s0 == std::string::npos) s0 = 0;
+  if (noCut && nCut > s0) fprintf(stderr, "endcut_keep %zu pause %lld spf %zu\n", nCut - s0, (long long)ec.pause, n / (size_t)ec.total);
   std::vector<float> y(w + s0, w + n);
   FadeIn(y.data(), y.size()); FadeOut(y.data(), y.size());
   onChunk(y.data(), y.size(), 0.0);
@@ -553,13 +674,103 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
   return true;
 }
 
+// A sentence of under kMinSentenceLetters letters that SplitSentences could not join to another (a whole line of "Eh?"
+// or "Huh?"). The models were trained on almost no one-word clips and none of a bare sound, and on such a short input
+// they often run off into seconds of noise; the output is also random from run to run. So: a pause ("... ") goes in
+// front, which steadies the model (garbles 10/48 -> 2/192 in tests) and is trimmed off again; a result that sounds
+// longer than kShortOkSec is made again, up to kShortTries times, the shortest kept; and what is still too long is cut
+// at kShortCapSec with a short fade, so a garble can never run on for seconds.
+static constexpr double kShortOkSec = 1.0, kShortCapSec = 1.1;
+static constexpr int kShortTries = 4;
+static double SoundingSeconds(const std::vector<float>& w, size_t* first = nullptr) {
+  size_t a = 0, b = w.size();
+  while (a < b && std::fabs(w[a]) < 0.02f) a++;
+  while (b > a && std::fabs(w[b - 1]) < 0.02f) b--;
+  if (first) *first = a;
+  return (b - a) / (double)kSampleRate;
+}
+
+// 2026-11-29: a sentence made only of bare interjections ("Hmm?", "Eh?", "Hmph!", "Uh..."): no model says these well yet
+// (short-line top-up pilot: still nonsense on lone words, PLAN.md 2026-11-29), so a line that is only that is not spoken.
+// Inside a longer sentence (SplitSentences joins them) they are spoken as usual. Real one-word replies (Yes. Aye! Indeed.) are;
+// not a lone Hey! (2026-11-30: weird on every pilot take, same eɪ vowel as Eh?).
+static bool BareInterjectionsOnly(const std::string& s) {
+  static const std::regex word("h+m+|m+h*m+|hmph|hr+m+|gr+|sh+|pf+t*|eh+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|ahem|phew|psst|meh|hey",
+                               std::regex::icase | std::regex::ECMAScript);
+  int words = 0; std::string w;
+  auto done = [&]() { if (w.empty()) return true; words++; bool ok = std::regex_match(w, word); w.clear(); return ok; };
+  for (unsigned char ch : s) {
+    if (std::isalpha(ch)) w += (char)ch;
+    else if (std::isdigit(ch) || ch >= 0x80) return false;
+    else if (!done()) return false;
+  }
+  return done() && words > 0;
+}
+
+// 2026-11-30: bare interjections that ARE spoken alone with the speaker's short style on an Interj model: the ones in the
+// short-line training set (voicepack-v2/text/short_lines.txt) that sound right. Not Eh? and Shh! (owner: bad on every
+// checkpoint, short_style2 page 2026-11-30), nor Mhm (bad 5/5, engine_short page), nor the untrained Pfft, Psst, Ahem, Meh, Hrm. PLAN.md 2026-11-30.
+static bool SpokenBare(const std::string& s) {
+  static const std::regex word("h+m+|mm+|hmph|gr+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|phew",
+                               std::regex::icase | std::regex::ECMAScript);
+  std::string w;
+  for (unsigned char ch : s) {
+    if (std::isalpha(ch)) { w += (char)ch; continue; }
+    if (!w.empty() && !std::regex_match(w, word)) return false;
+    w.clear();
+  }
+  return w.empty() || std::regex_match(w, word);
+}
+
+bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
+                             std::string* err, const std::string& voice) {
+  std::vector<int64_t> ids = Tokenize(Phonemize("... " + sentence, voice));
+  if (ids.size() < 2) return true;
+  if (ids.size() > 510) ids.resize(510);  // PL-BERT position limit (few ASCII letters, but many others: a long non-English line)
+  std::vector<float> best;
+  double bestLen = 1e9;
+  std::lock_guard<std::mutex> lk(runMutex_);
+  try {
+    for (int attempt = 0; attempt < kShortTries; attempt++) {
+      std::vector<float> pcm;
+      // 2026-12-01: the streaming pair has no whole-sentence session (RunWhole on it crashed the engine at its "Hi." warm-up).
+      auto collect = [&pcm](const float* p, size_t n, double) { pcm.insert(pcm.end(), p, p + n); return true; };
+      if (!(streaming_ ? RunStreaming(ids, style, speed, collect, true) : RunWhole(ids, style, speed, collect, true)))
+        return false;
+      double len = SoundingSeconds(pcm);
+      if (len < bestLen) { bestLen = len; best.swap(pcm); }
+      if (bestLen <= kShortOkSec) break;
+    }
+  } catch (const std::exception& e) {
+    *err = std::string("onnxruntime: ") + e.what();
+    return false;
+  }
+  size_t first = 0;
+  if (SoundingSeconds(best, &first) > kShortCapSec) {
+    size_t end = std::min(best.size(), first + (size_t)(kShortCapSec * kSampleRate)), fade = kSampleRate * 8 / 100;
+    best.resize(end);
+    for (size_t i = 0; i < fade && i < end; i++) best[end - 1 - i] *= (float)i / fade;
+  }
+  return best.empty() || onChunk(best.data(), best.size(), 0);
+}
+
 bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
-                        std::string* err, const std::string& voice, bool trimLead) {
+                        std::string* err, const std::string& voice, bool trimLead, bool shortStyle) {
   // Nothing speakable (e.g. the addon's "." preload ping that makes SAPI load a voice's model early): no audio at all,
   // so the ping doesn't hold up WoW's speech queue (it used to render ~0.9 s of near-silence).
   if (std::none_of(sentence.begin(), sentence.end(), [](char ch) { return std::isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80; }))
     return true;
-  std::vector<int64_t> ids = Tokenize(Phonemize(sentence, voice));
+  int letters = 0;
+  for (unsigned char c : sentence) letters += std::isalnum(c) ? 1 : 0;
+  // A lone line of bare interjections is not spoken (BareInterjectionsOnly), except with the short style on an Interj model
+  // for the ones SpokenBare lists. ST2_SPEAK_BARE=1 (tests): speak them all.
+  if (letters < kMinSentenceLetters && BareInterjectionsOnly(sentence) && !getenv("ST2_SPEAK_BARE") &&
+      !(interj_ && shortStyle && SpokenBare(sentence)))
+    return true;
+  // (Not a long line with few ASCII letters, e.g. one in another script: that is no short sentence, and four tries of it take long.)
+  if (letters < kMinSentenceLetters && !interj_ && sentence.size() < 64) return SynthesizeShort(sentence, style, speed, onChunk, err, voice);
+  std::vector<int64_t> ids = Tokenize(Phonemize(sentence, voice, interj_));
+  if (getenv("ST2_DEBUG_PHON")) fprintf(stderr, "phon[%s]: %s\n", interj_ ? "interj" : "espeak", Phonemize(sentence, voice, interj_).c_str());
   if (ids.size() < 2) return true;
   if (ids.size() > 510) ids.resize(510);  // PL-BERT position limit
   std::lock_guard<std::mutex> lk(runMutex_);
@@ -580,10 +791,10 @@ std::string Engine::EndProfiling() {
 }
 
 bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
-                        std::vector<float>* pcm, std::string* err, const std::string& voice) {
+                        std::vector<float>* pcm, std::string* err, const std::string& voice, bool shortStyle) {
   pcm->clear();
   return Synthesize(sentence, style, speed, [pcm](const float* p, size_t n, double) { pcm->insert(pcm->end(), p, p + n); return true; },
-                    err, voice);
+                    err, voice, false, shortStyle);
 }
 
 // ---- Model cache (2026-11-28: idle models are unloaded) ----
