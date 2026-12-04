@@ -2,7 +2,7 @@
   "_comment": [
     "Where the setup downloads the voice models from: a Hugging Face model repository (one folder per accent group,",
     "installer/voices-info.txt lists its files). Read by tools/Build-Installer.ps1 and tools/voices-info.py.",
-    "PLACEHOLDER still true: the v2.0 models are uploaded (2026-12-04, commit 01157a2) but the repository is PRIVATE, and",
+    "PLACEHOLDER still true: the v2.0 models are uploaded (2026-12-04, commit 323344b, history squashed) but the repository is PRIVATE, and",
     "the build reads it without a login. While placeholder is true the build only warns that Hugging Face lacks them (so",
     "the setup still compiles); such a setup can only install models from a voices folder beside it (Build-Installer.ps1",
     "-Local). When the repository is public: set placeholder to false, run tools/voices-info.py hf, commit both files.",
