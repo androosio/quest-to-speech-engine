@@ -6,8 +6,9 @@
     Needs Inno Setup 6 (ISCC.exe) and the signed release package (-Engine: pkg\QuestToSpeechEngine as the release
     workflow packages it, or an unzipped QuestToSpeechEngine.zip). Reads installer\voices-info.txt (every voice file,
     its SHA-256 and size; tools/voices-info.py writes it), installer\voices-version.txt (the voices' version, which
-    tools/voices-info.py writes too: the setup registers it as the voice "Quest To Speech StyleTTS2 Voices <version>",
-    by which the addon tells older voices) and installer\voices-source.json (the Hugging Face repository), and:
+    tools/voices-info.py writes too: the setup registers it, with its own -Version as the engine's, as the voice
+    "Quest To Speech StyleTTS2 Voices <version> Engine <setup version>", by which the addon tells older voices and an
+    older engine) and installer\voices-source.json (the Hugging Face repository), and:
       - checks that Hugging Face has each model as listed (by SHA-256), at the repository's commit now (or the one
         voices-source.json pins): the setup downloads from that commit, so a model changed on Hugging Face later never
         reaches a setup built before (it would fail its hash check)

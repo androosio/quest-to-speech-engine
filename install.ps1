@@ -10,7 +10,7 @@ Copies out\ (or, from a release zip, the folder this script is in: engine DLL, o
 models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
 registers the COM engine and one SAPI voice per styles\<model> folder (styles\<model>\model.txt = a shared group model): "StyleTTS2 <Model>" (token
 QuestToSpeech_st2_<model>), and, from voices-version.txt beside the voices (the setup installs one; tools/voices-info.py
-writes installer/voices-version.txt), one more: "Quest To Speech StyleTTS2 Voices <version>" (token
+writes installer/voices-version.txt), one more: "Quest To Speech StyleTTS2 Voices <version> Engine <engine version>" (token
 QuestToSpeech_st2_version), by which the addon tells older voices. The Spoken Players voices are not touched. Speakers are chosen by the addon's "{sp:N}"
 code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log.
 
@@ -204,7 +204,14 @@ $versionFile = Join-Path $App 'voices-version.txt'
 if ($voiceDirs -and (Test-Path $versionFile)) {
     $version = (Get-Content $versionFile -First 1).Trim()
     if ($version -notmatch '^\d+(\.\d+)*$') { throw "$versionFile is not a version: '$version'" }
-    Register-Voice 'version' "Quest To Speech StyleTTS2 Voices $version" $voiceDirs[0]
+    # The engine's version too, when a release's VERSION file ("2.0.0 (abc1234)") is beside the engine or this script:
+    # the addon tells an older engine by it. A dev build has none: the addon takes that for older once it asks for a
+    # minimum engine version.
+    $engineVersion = ''
+    foreach ($f in @((Join-Path $App 'VERSION'), (Join-Path $PSScriptRoot 'VERSION'))) {
+        if (-not $engineVersion -and (Test-Path $f) -and ((Get-Content $f -First 1) -match '^(\d+(\.\d+)*)')) { $engineVersion = " Engine $($Matches[1])" }
+    }
+    Register-Voice 'version' "Quest To Speech StyleTTS2 Voices $version$engineVersion" $voiceDirs[0]
 } elseif ($voiceDirs) {
     Write-Warning "no voices-version.txt in ${App}: the addon will report these voices as older (copy installer\voices-version.txt beside them)"
 }

@@ -29,8 +29,8 @@ ESPEAK below); voices-info.txt then describes DIR. Without --stage a voice witho
 
 installer/voices-version.txt (committed beside voices-info.txt) gets the version of this set of voices, yyyy.MM.dd.HHmm
 (UTC): the commit's date for 'hf', the time of the run for 'local'; kept as it was when the list of files is unchanged.
-The setup registers one more Windows voice, "Quest To Speech StyleTTS2 Voices <version>", as WoW tells addons only the
-voices' names; the addon (qts-addon-st2 tools/gen_st2_voices.py --version) is built with the version it was made for
+The setup registers one more Windows voice, "Quest To Speech StyleTTS2 Voices <version> Engine <setup version>", as WoW
+tells addons only the voices' names; the addon (qts-addon-st2 tools/gen_st2_voices.py --version) is built with the version it was made for
 and tells players whose voices are older.
 """
 import argparse
