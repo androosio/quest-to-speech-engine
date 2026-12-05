@@ -9,8 +9,12 @@
 #define AppGuid "D437CA1B-0875-4AA4-B32C-EB24E62D3A51"
 #define AppId "{{" + AppGuid + "}"
 #define SetupName "QuestToSpeechVoices-Setup"
-; Where install.ps1 installs (its -App default): the setup installs there too, so either finds the other's install.
-#define AppDirName "StyleTTS2 Voices"
+; The default install folder's name, under Program Files (install.ps1's -App default too, so either finds the other's
+; install; a first install may choose another folder, which install.ps1 then reads from the uninstall entry).
+#define AppDirName "Quest To Speech"
+; The default until 2026-12-05 (v1.0.0), kept by the installs made then. It is still the default on a PC where the old
+; Spoken Players voicepack sits in the new one (its setup installs to "Quest To Speech" too: the two share file names).
+#define OldAppDirName "StyleTTS2 Voices"
 ; The engine's COM class, as install.ps1 registers it (its $Clsid): the uninstaller's fallback removes it. Used in [Code]
 ; strings only (elsewhere its brace would have to be doubled).
 #define Clsid "{6B0E7E21-5C3F-4D8A-9F0B-2A4C1E9D7B31}"

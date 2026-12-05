@@ -96,7 +96,10 @@ an admin PowerShell. Or run the setup.
 
 ## The setup
 
-`QuestToSpeechVoices-Setup.exe` installs to `C:\Program Files\StyleTTS2 Voices` (install.ps1's folder): the release
+`QuestToSpeechVoices-Setup.exe` installs to `C:\Program Files\Quest To Speech` by default (install.ps1's folder; `C:\Program Files\StyleTTS2 Voices`,
+the default until v1.0.0, where the old Spoken Players voicepack has that folder or install.ps1 installed there); a first
+install asks for the folder (silent: `/DIR="D:\folder"`), a later setup installs where the last one did without asking
+(to move the voices: uninstall, then install), and install.ps1 uses that folder too. It installs the release
 package, each voice's small files (style `.bin` files, `model.txt`, `espeak.txt`), and the accent-group models, which it
 downloads from Hugging Face (each checked by SHA-256, from the commit the setup was built at; every URL is listed on the
 Ready page) or takes from a `voices\` folder beside it. Then it does what `install.ps1 -Register` does, in its own code, with no

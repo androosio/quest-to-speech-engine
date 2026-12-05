@@ -596,7 +596,7 @@ static BOOL uninstall_voicepack(void)
     while ((tail = wcsrchr(dir, '\\')) && !tail[1]) *tail = 0;
     if (!uninstaller[0])
     {
-        say(L"The voices' uninstaller is not registered: remove C:\\Program Files\\StyleTTS2 Voices by hand.");
+        say(L"The voices' uninstaller is not registered: remove their folder (C:\\Program Files\\Quest To Speech) by hand.");
         return FALSE;
     }
 
