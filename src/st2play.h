@@ -52,6 +52,8 @@ class DirectPlayer {
     std::lock_guard<std::mutex> lk(m_);
     return mainEnd_ != (size_t)-1 && pushed_ > mainEnd_ && popped_ + slack >= mainEnd_ && !done_;
   }
+  // Samples pushed that the feeder has not handed to the device yet (the device holds up to ~120 ms more).
+  size_t Queued() { std::lock_guard<std::mutex> lk(m_); return pushed_ - popped_; }
   // No more audio: Wait() returns once the device has played everything.
   void Finish() { std::lock_guard<std::mutex> lk(m_); finished_ = true; cv_.notify_all(); }
   // True once all audio played (after Finish), or the player stopped/failed.

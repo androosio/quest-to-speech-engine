@@ -39,7 +39,7 @@ A text with nothing speakable (`{sp:0}.`) renders no audio: the addon uses it to
 ## Voice token values (written by install.ps1)
 
 `ModelPath`, `StyleDir`, `DataDir`, `EspeakVoice` (en-us; en-029 for trolls), `Threads` (0 = physical cores - 2,
-clamped to 2-8), `ShoutBlend` (0-100, shout style mixed into sentences ending in "!"), `Streaming` (0/1, default 1:
+clamped to 2-8; with 4 cores or fewer, one per core when the cores run two threads each, else all but one), `ShoutBlend` (0-100, shout style mixed into sentences ending in "!"), `Streaming` (0/1, default 1:
 used when the `.front.onnx` + `.gen.onnx` pair is installed), `DirectPlayback` (0/1, default 1: in WoW the engine
 plays its own 24 kHz audio through WASAPI and hands WoW silence of the same length, because WoW asks SAPI for 16 kHz;
 WoW's master volume, mute and sound device then don't apply; WASAPI failure falls back to the normal path).

@@ -13,7 +13,8 @@
 //              cyborg [amount] [f0] (mechagnome), suboct (earthen), ghost [wet] (ethereal). Such a voice is synthesised a whole
 //              sentence at a time (no streaming within the sentence); reverb / echo tails run on into the next piece.
 //   DataDir    folder holding libespeak-ng.dll and espeak-ng-data\ (the engine DLL's folder by default)
-//   Threads    onnxruntime threads (DWORD; 0 or absent = physical cores - 2, clamped to 2..8: leaves cores for WoW)
+//   Threads    onnxruntime threads (DWORD; 0 or absent = physical cores - 2, clamped to 2..8: leaves cores for WoW; with 4 cores
+//              or fewer: one per core when the cores run two threads each, else all cores but one)
 //   EspeakVoice espeak-ng voice for the phonemes (default en-us; en-029 for trolls, as the model was trained)
 //   Streaming  1 = stream sentences in chunks when <model>.front/.gen.onnx exist (DWORD, default 0: WoW renders a whole
 //              utterance before playing it, so chunking only adds overlap work there; whole-sentence is fastest)
@@ -140,15 +141,27 @@ static int AutoMaxModels(const std::string& modelPath, double* ramGB) {
   return std::max(2, std::min(1000, (int)(ramMB / 10.0 / perModelMB)));
 }
 // Physical cores - 2 (WoW keeps its own main and render threads busy), clamped to 2..8 (more gained little in tests).
+// 2026-12-05: with 4 cores or fewer that left 2 threads, too few on a slow CPU (a Steam Deck, 4 cores / 8 threads, made a
+// sentence in half the time with 4 as with 2, idle and beside 4 busy threads; 3 and 6 were slower than 4). So up to 4 cores:
+// one thread per core when each core runs two threads (the game keeps the cores' other halves), else all cores but one.
+static int AutoThreadsFor(int cores, int logical) {
+  if (cores <= 0) cores = 4;
+  if (cores <= 4) return std::max(2, logical > cores ? cores : cores - 1);
+  return std::max(2, std::min(8, cores - 2));
+}
 static int AutoThreads() {
   DWORD len = 0;
   GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
   std::vector<char> buf(len);
-  int cores = 0;
+  int cores = 0, logical = 0;
   if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len))
-    for (DWORD off = 0; off < len; cores++) off += ((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off))->Size;
-  if (!cores) cores = 4;
-  return std::max(2, std::min(8, cores - 2));
+    for (DWORD off = 0; off < len; cores++) {
+      auto* info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
+      for (WORD g = 0; g < info->Processor.GroupCount; g++)
+        for (KAFFINITY m = info->Processor.GroupMask[g].Mask; m; m &= m - 1) logical++;
+      off += info->Size;
+    }
+  return AutoThreadsFor(cores, logical);
 }
 static double NowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static std::string Utf8(const wchar_t* w, size_t n) {
@@ -243,13 +256,21 @@ struct Piece { std::string text; int speaker = 0; float speed = 1.f; float volum
 // Synthesise-ahead: a detached worker renders pieces in order while Speak writes the finished ones, so a PC only
 // has to keep up with real time; an abort returns at once (the worker drops the rest after its current sentence).
 // Prefetch cache: sentences synthesised in the background ({pre} requests), keyed by model|speaker|speed|text. A live
-// request takes a cached sentence at once, waits for one in progress, or takes a queued one over. The worker starts a
+// request takes a cached sentence at once, plays one in progress from the chunks made so far (2026-12-05: it used to wait
+// for all of it, seconds on a slow CPU), or takes a queued one over. The worker starts a
 // job only when no live request is synthesising (and not within 100 ms of a prefetch request, so the line's first
 // piece, sent just after it, gets the CPU first).
 struct PrefetchCache {
-  struct Job { std::shared_ptr<st2::Engine> eng; std::string key, text, voice; std::vector<float> style; float speed; bool shortStyle; };
+  struct Job { std::shared_ptr<st2::Engine> eng; std::string key, text, voice; std::vector<float> style; float speed; bool shortStyle; bool whole; };
+  // A sentence being made: its chunks so far. holdUntil: the first must not start playing before (steady-clock seconds).
+  struct Flight { std::vector<std::vector<float>> chunks; double holdUntil = 0; bool finished = false; };
   std::mutex m; std::condition_variable cv;
   std::deque<Job> queue;
+  std::map<std::string, std::shared_ptr<Flight>> flights;  // the running job's
+  // When the next prefetched sentence's turn to play is expected (steady-clock seconds): the end of the line's piece before
+  // it. The engine plans a sentence's chunks against it: one chunk when it is made in time, else chunks that can be played
+  // as they come.
+  double due = 0;
   std::map<std::string, std::vector<float>> done;
   std::deque<std::string> order;  // insertion order of done, for the size cap
   std::set<std::string> running;
@@ -260,10 +281,13 @@ struct PrefetchCache {
   static constexpr size_t kMaxQueue = 64;  // sentences waiting: more are dropped (they are synthesised when their line comes)
 };
 static PrefetchCache g_pre;
+static std::atomic<double> g_lineEnd{0};  // when the piece spoken last ends (steady-clock seconds): Speak's return + its length
 static double NowSec2() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static void PrefetchWorker() {
   for (;;) {
     PrefetchCache::Job job;
+    auto fl = std::make_shared<PrefetchCache::Flight>();
+    double head = 0;
     {
       std::unique_lock<std::mutex> lk(g_pre.m);
       for (;;) {
@@ -272,14 +296,31 @@ static void PrefetchWorker() {
       }
       job = std::move(g_pre.queue.front()); g_pre.queue.pop_front();
       g_pre.running.insert(job.key);
+      g_pre.flights[job.key] = fl;
+      head = std::max(0.0, g_pre.due - NowSec2());
     }
-    std::vector<float> pcm; std::string err;
+    std::string err; bool ok = false;
     // Nothing may leave a thread of the caller's process: an uncaught exception would close WoW.
-    try { job.eng->Synthesize(job.text, job.style, job.speed, &pcm, &err, job.voice, job.shortStyle); }
-    catch (const std::exception& e) { pcm.clear(); Log(std::string("prefetch: ") + e.what()); }
-    catch (...) { pcm.clear(); Log("prefetch: unknown error"); }
+    try {
+      ok = job.eng->Synthesize(job.text, job.style, job.speed, [&](const float* x, size_t n, double hold) {
+        std::lock_guard<std::mutex> lk(g_pre.m);
+        if (fl->chunks.empty()) fl->holdUntil = NowSec2() + hold;
+        fl->chunks.emplace_back(x, x + n);
+        g_pre.cv.notify_all();
+        return true;
+      }, &err, job.voice, false, job.shortStyle, !job.whole, head);
+    }
+    catch (const std::exception& e) { Log(std::string("prefetch: ") + e.what()); }
+    catch (...) { Log("prefetch: unknown error"); }
+    std::vector<float> pcm;
     std::lock_guard<std::mutex> lk(g_pre.m);
+    if (!ok) fl->chunks.clear();  // as before: a failed sentence is cached as nothing
+    for (const auto& c : fl->chunks) pcm.insert(pcm.end(), c.begin(), c.end());
+    fl->finished = true;
+    g_pre.flights.erase(job.key);
     g_pre.running.erase(job.key);
+    // The sentence after this one comes when this one has played: from its turn, or from when it could start.
+    g_pre.due = std::max(g_pre.due, fl->holdUntil) + pcm.size() / (double)st2::kSampleRate;
     g_pre.done[job.key] = std::move(pcm); g_pre.order.push_back(job.key);
     while (g_pre.order.size() > PrefetchCache::kMax) { g_pre.done.erase(g_pre.order.front()); g_pre.order.pop_front(); }
     g_pre.cv.notify_all();
@@ -464,9 +505,11 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         for (const auto& j : g_pre.queue) if (j.key == k) { queued = true; break; }
         if (queued) continue;
         if (g_pre.queue.size() >= PrefetchCache::kMaxQueue) break;
-        g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed, useShort(p)}); n++;
+        g_pre.queue.push_back({engine, k, p.text, voice_, styleFor(p), p.speed, useShort(p), fx.Any()}); n++;
       }
       g_pre.notBefore = NowSec2() + 0.1;
+      // These follow the piece that plays now: their turn comes when it ends (g_lineEnd; now, when that is not known).
+      if (n) g_pre.due = std::max(g_lineEnd.load(), NowSec2());
       g_pre.cv.notify_all();
       Log(Fmt("prefetch %s sp:%d: %d sentences queued", model_.c_str(), speaker, n));
       return S_OK;
@@ -502,13 +545,34 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         bool trim = first && trimCode;  // {trim}: the line's first sentence; its leading silence is pure waiting
         // Prefetched? Take it, wait for it if it is being made, or take a queued job over.
         std::vector<float> cached; bool have = false;
+        std::shared_ptr<PrefetchCache::Flight> fl;  // the sentence is being prefetched right now
         if (!trim) {
           PrefetchCache::Job taken;  // declared before the lock: if it held a model's last reference, the model is freed after unlocking
           std::unique_lock<std::mutex> lk(g_pre.m);
-          while (g_pre.running.count(keys[pi])) g_pre.cv.wait_for(lk, std::chrono::milliseconds(10));
+          auto f = g_pre.flights.find(keys[pi]);
+          if (f != g_pre.flights.end()) fl = f->second;
           auto it = g_pre.done.find(keys[pi]);
           if (it != g_pre.done.end()) { cached = it->second; have = true; }
           for (auto q = g_pre.queue.begin(); q != g_pre.queue.end(); ++q) if (q->key == keys[pi]) { taken = std::move(*q); g_pre.queue.erase(q); break; }
+        }
+        if (fl) {
+          // Its chunks as they come (an effect voice: all of it first, then the effect), the first not before its hold.
+          std::vector<float> all;
+          for (size_t taken = 0;;) {
+            std::vector<float> c; double until = 0;
+            {
+              std::unique_lock<std::mutex> lk(g_pre.m);
+              while (fl->chunks.size() <= taken && !fl->finished && !pl->abort) g_pre.cv.wait_for(lk, std::chrono::milliseconds(10));
+              if (fl->chunks.size() <= taken) break;  // all taken, or stopped
+              c = fl->chunks[taken]; until = taken == 0 ? fl->holdUntil : 0; taken++;
+            }
+            for (auto& v : c) v *= p.volume;
+            if (fx.Any()) all.insert(all.end(), c.begin(), c.end());
+            else push(std::move(c), until);
+          }
+          if (fx.Any()) push(tail.Process(PieceFx(fx, p.text), all, st2::kSampleRate));
+          first = false;
+          continue;
         }
         if (have) {
           for (auto& v : cached) v *= p.volume;
@@ -524,7 +588,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
           push(std::move(c), hold > 0 && first ? NowSec() + hold : 0);
           first = false;
           return !pl->abort.load();
-        }, &e, voice, trim, shorts[pi] != 0);
+        }, &e, voice, trim, shorts[pi] != 0, !fx.Any());
         if (!ok) { Log("Synthesize: " + e); std::lock_guard<std::mutex> lk(pl->m); pl->failed = true; break; }
         if (fx.Any()) { push(tail.Process(PieceFx(fx, p.text), whole, st2::kSampleRate)); first = false; }
       }
@@ -576,7 +640,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     auto logLine = [&]() {
       Log(Fmt("line %s sp:%d %zu chars: first speech %.2fs, done %.2fs for %.1fs audio%s%s", model_.c_str(), speaker, chars,
               firstAudio, Secs(tStart), samples / (double)st2::kSampleRate, aborted ? " (stopped early)" : "",
-              dp ? Fmt(" (direct playback, 24 kHz; SAPI volume %u)", (unsigned)vol).c_str() : ""));
+              dp ? Fmt(" (direct playback, 24 kHz; SAPI volume %u; %.1fs left to play)", (unsigned)vol, silenceOut / (double)outRate).c_str() : ""));
     };
     for (;;) {
       std::vector<float> pcm;
@@ -603,9 +667,8 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         for (size_t i = 0; i < pcm.size(); i++) d[i] = (int16_t)(SoftLimit(pcm[i]) * 32767.f);
         dp->Push(d.data(), d.size());
         inTotal += pcm.size();
-        size_t want = (size_t)((unsigned long long)inTotal * outRate / st2::kSampleRate);
-        zeros.assign(want - silenceOut, 0.f); silenceOut = want;
-        if (!write(zeros)) { dp->Stop(); pl->abort = true; aborted = (site->GetActions() & SPVES_ABORT) != 0; if (aborted) logLine(); return S_OK; }
+        // The caller's silence is written at the end (below), as long as the speech still has to play by then.
+        if (site->GetActions() & SPVES_ABORT) { dp->Stop(); pl->abort = true; aborted = true; logLine(); return S_OK; }
         continue;
       }
       res.clear(); rs.Push(pcm.data(), pcm.size(), &res);
@@ -617,6 +680,14 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::vector<float> endTail; { std::lock_guard<std::mutex> lk(pl->m); endTail.swap(pl->endTail); }
     comp.Run(endTail);
     if (dp) {
+      // 2026-12-05: the caller plays its silent stream from now, when the whole request is made, but the speech has been playing
+      // since its first chunk. The stream used to be as long as the speech, so the client reported the piece finished that much
+      // after its last word: nothing on a fast PC, seconds of dead air before the next sentence on a slow one (a Steam Deck made
+      // a 6 s sentence in 5 s: 4 s of it). So: as long as what is still to play (queued here + what the device holds, ~120 ms)
+      // and a little more, since the next request cuts a line that is still speaking; never longer than the speech.
+      const size_t left = std::min(inTotal, dp->Queued() + (size_t)(st2::kSampleRate * 0.17));
+      zeros.assign((size_t)((unsigned long long)left * outRate / st2::kSampleRate), 0.f); silenceOut = zeros.size();
+      if (!write(zeros)) { dp->Stop(); pl->abort = true; aborted = (site->GetActions() & SPVES_ABORT) != 0; if (aborted) logLine(); return S_OK; }
       dp->MarkMainEnd();
       if (!endTail.empty()) {
         std::vector<int16_t> d(endTail.size());
@@ -632,6 +703,8 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     res.clear(); if (!dp) rs.Flush(&res);
     if (!res.empty()) write(res);
     if (dp) dp->Finish();  // the player plays the rest on its own thread; the caller's silent stream runs as long as the speech
+    // the caller starts playing its stream now: the real speech, or the silence written for what is left of it
+    if (chars > 1) g_lineEnd = NowSec() + (dp ? silenceOut / (double)outRate : samples / (double)st2::kSampleRate);
     logLine();
     return S_OK;
   }

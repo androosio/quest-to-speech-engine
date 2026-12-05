@@ -429,7 +429,8 @@ static Ort::Env& GlobalEnv(int threads) {
     Ort::ThreadingOptions to;
     to.SetGlobalIntraOpNumThreads(threads);
     to.SetGlobalInterOpNumThreads(1);
-    to.SetGlobalSpinControl(true);
+    const char* spin = getenv("ST2_SPIN");  // tests: ST2_SPIN=0 turns the idle spinning off
+    to.SetGlobalSpinControl(!(spin && *spin == '0'));
     env = std::make_unique<Ort::Env>(to, ORT_LOGGING_LEVEL_WARNING, "st2");
   }
   return *env;
@@ -571,8 +572,90 @@ bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>&
   return true;
 }
 
+// 2026-12-05 slow CPUs (a player's Steam Deck: over 10 s from text to voice). Measured on one (4 Zen 2 cores): the generator
+// takes ~6.4 ms per 12.5 ms frame at 2 threads, and the fixed plan below (16/32, 48, 96, 192 frames, each with up to 68 frames
+// of overlap) then costs 1.4-2x a single pass and holds a 6 s sentence back 1.7 s (2.5 s with a game's load). So the plan
+// adapts: the generator's speed on this PC is learned from every chunk (process-wide: the models share one architecture),
+// and where the fixed plan would need a hold, the chunks are sized so each is ready when the audio before it has played:
+// fewer, larger chunks, down to the whole sentence at once. A PC fast enough for the fixed plan keeps it unchanged.
+namespace {
+constexpr double kFrameSec = (double)Engine::kHop / kSampleRate;
+constexpr double kFixedFrames = 6;    // a chunk takes ~ speed * (window frames + kFixedFrames)
+constexpr double kPlanMargin = 1.15;  // plans assume the generator this much slower than measured
+constexpr int64_t kMinChunk = 32, kLeadGuess = 21;  // frames; the leading silence {trim} drops, before it is known
+struct GenSpeed { std::mutex m; double secPerFrame = 0; };
+GenSpeed& Speed() { static GenSpeed g; return g; }
+double KnownSpeed() { auto& g = Speed(); std::lock_guard<std::mutex> lk(g.m); return g.secPerFrame; }
+void LearnSpeed(double secPerFrame) {
+  auto& g = Speed(); std::lock_guard<std::mutex> lk(g.m);
+  g.secPerFrame = g.secPerFrame > 0 ? 0.7 * g.secPerFrame + 0.3 * secPerFrame : secPerFrame;
+}
+struct ChunkPlanner {
+  int64_t F, Fe;  // frames the front made, frames to emit
+  double speed;   // seconds per window frame
+  int64_t Window(int64_t s, int64_t e) const {
+    int64_t xe = e == Fe ? e : std::min<int64_t>(F, e + Engine::kCrossfade);
+    return std::min<int64_t>(F, xe + Engine::kContext) - std::max<int64_t>(0, s - Engine::kContext);
+  }
+  double Cost(int64_t s, int64_t e) const { return speed * (Window(s, e) + kFixedFrames); }
+  // The hold a plan needs (v[0] = 0, v[1] = the first chunk's end): time 0 = the first chunk is ready; the first `lead` frames
+  // are not played. The worst lateness of a later chunk against the audio played by then.
+  double Hold(const std::vector<int64_t>& v, int64_t lead) const {
+    double ready = 0, worst = 0;
+    for (size_t j = 1; j + 1 < v.size(); j++) {
+      ready += Cost(v[j], v[j + 1]);
+      worst = std::max(worst, ready - (v[j] - lead) * kFrameSec);
+    }
+    return worst;
+  }
+  // Chunks from `pos` on, each the largest that is ready in time when playback starts `hold` s after time 0, appended to *out.
+  // False when one of at least kMinChunk frames can't be.
+  bool Fit(int64_t pos, int64_t lead, double hold, std::vector<int64_t>* out, double* work = nullptr) const {
+    double ready = 0;
+    while (pos < Fe) {
+      const double due = hold + (pos - lead) * kFrameSec;
+      int64_t e = Fe;
+      if (ready + Cost(pos, Fe) > due) {
+        const int64_t window = (int64_t)((due - ready) / speed - kFixedFrames);
+        e = pos + window - (pos - std::max<int64_t>(0, pos - Engine::kContext)) - Engine::kCrossfade - Engine::kContext;
+        if (Fe - e < kMinChunk) e = Fe - kMinChunk;  // no tiny last chunk
+        if (e - pos < kMinChunk) return false;
+      }
+      ready += Cost(pos, e);
+      if (out) out->push_back(e);
+      pos = e;
+    }
+    if (work) *work = ready;
+    return true;
+  }
+  // The hold with which the rest (from `pos`) follows without a gap, and that plan appended to *out; *score = the hold plus
+  // kWorkWeight of the plan's work. The least hold needs many small chunks, each with its overlap: a little more hold can
+  // save much work (the next sentence is made after this one, and has to be ready when this one ends), so up to 0.4 s more
+  // is taken where that scores better.
+  static constexpr double kWorkWeight = 0.3;
+  // floor: playback can't start sooner than this anyway (a prefetched sentence, whose turn comes later).
+  double MinHold(int64_t pos, int64_t lead, std::vector<int64_t>* out, double* score = nullptr, double floor = 0) const {
+    if (pos >= Fe) { if (score) *score = floor; return floor; }
+    double lo = floor, hi = std::max(floor, Cost(pos, Fe) + std::max<int64_t>(0, lead - pos) * kFrameSec);  // the rest as one chunk always fits
+    if (Fit(pos, lead, floor, nullptr)) hi = floor;
+    else for (int i = 0; i < 12; i++) { double mid = (lo + hi) / 2; (Fit(pos, lead, mid, nullptr) ? hi : lo) = mid; }
+    double best = hi, bestScore = 1e30, work = 0;
+    for (int i = 0; i <= 4; i++)
+      if (Fit(pos, lead, hi + 0.1 * i, nullptr, &work) && hi + 0.1 * i + kWorkWeight * work < bestScore) { best = hi + 0.1 * i; bestScore = best + kWorkWeight * work; }
+    Fit(pos, lead, best, out);
+    if (score) *score = bestScore;
+    return best;
+  }
+};
+}  // namespace
+
 // Streaming, as styletts2/speed/stream/stream.py (the reference implementation it was checked against).
-bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead) {
+// live: someone hears the chunks as they come. Else (a warm-up, an effect voice, a short sentence's tries) the sentence is one
+// chunk: no overlap to compute twice. headStart: seconds from this call before which playback can't start anyway (a prefetched
+// sentence: the one before it is still playing): the plan may use that time, down to one chunk when the whole sentence fits in it.
+bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart) {
+  const auto tCall = std::chrono::steady_clock::now();
+  auto headLeft = [&] { return std::max(0.0, headStart - std::chrono::duration<double>(std::chrono::steady_clock::now() - tCall).count()); };
   FrontInputs f;
   MakeInputs(f, impl_->mem, ids, style, speed, hasMix_, mixAlpha_, mixBeta_, hasNoise_, rng_);
   const char* fout[4] = {"gx", "har", "ref", "dur"};
@@ -598,10 +681,34 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
     endCut = true;
   }
 
-  // chunk plan: [0, first), then growing chunks; no tiny last chunk
-  std::vector<int64_t> b{0, std::min<int64_t>(trimLead ? kFirstChunkTrim : kFirstChunk, Fe)};
+  // chunk plan. Fixed: [0, first), then growing chunks; no tiny last chunk. ST2_FIXED_PLAN=1 (tests): always that one.
+  const int64_t firstFixed = std::min<int64_t>(trimLead ? kFirstChunkTrim : kFirstChunk, Fe);
+  std::vector<int64_t> b{0, firstFixed};
   for (int64_t size = kChunk; b.back() < Fe; size = std::min<int64_t>(size * 2, kMaxChunk)) b.push_back(std::min(b.back() + size, Fe));
   if (b.size() > 3 && b[b.size() - 1] - b[b.size() - 2] < kChunk / 3) b.erase(b.end() - 2);
+  const bool adapt = live && !getenv("ST2_FIXED_PLAN");
+  const bool trace = getenv("ST2_TRACE") != nullptr;
+  ChunkPlanner planner{F, Fe, KnownSpeed() * kPlanMargin};
+  const double head = headLeft();
+  if (!live) b = {0, Fe};
+  else if (adapt && planner.speed > 0 && head > 0 && planner.Cost(0, Fe) <= head) b = {0, Fe};  // made before its turn: one chunk
+  else if (adapt && planner.speed > 0 && (head > 0 || planner.Hold(b, trimLead ? kLeadGuess : 0) > 0.05)) {
+    // The first chunk that gives the earliest gapless start at the speed learned so far; the rest is planned again once this
+    // sentence's first chunk has been timed.
+    const int64_t lead = trimLead ? kLeadGuess : 0;
+    double fixedWork = planner.Cost(0, firstFixed);
+    for (size_t j = 1; j + 1 < b.size(); j++) fixedWork += planner.Cost(b[j], b[j + 1]);
+    double best = planner.Cost(0, firstFixed) + std::max(planner.Hold(b, lead), head - planner.Cost(0, firstFixed)) + ChunkPlanner::kWorkWeight * fixedWork;
+    for (int64_t c = firstFixed;; c = std::min(c + 8, Fe)) {
+      std::vector<int64_t> v{0, c};
+      double score = 0;
+      planner.MinHold(c, lead, &v, &score, std::max(0.0, head - planner.Cost(0, c)));
+      const double t = (1 + ChunkPlanner::kWorkWeight) * planner.Cost(0, c) + score;  // first audio + the weighted work
+      if (t < best * 0.97) { best = t; b = v; }
+      if (c == Fe) break;
+    }
+    if (trace) fprintf(stderr, "plan: first chunk %lld of %lld frames, %zu chunks (head start %.2fs)\n", (long long)b[1], (long long)Fe, b.size() - 1, head);
+  }
 
   const int XF = kCrossfade * kHop;
   std::vector<float> fade(XF), tail, gwin, hwin, y;
@@ -613,7 +720,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
     *xe = e == Fe ? e : std::min<int64_t>(F, e + kCrossfade);
     *a = std::max<int64_t>(0, s - kContext); *z = std::min<int64_t>(F, *xe + kContext);
   };
-  double rate = 0;
+  double rate = 0;  // generator seconds per (window frame + kFixedFrames), from this sentence's first chunk
   bool started = false, firstOut = true;
   // Anti-gap hold, worked out when the first audio goes out (chunk k0, starting `from` samples in): from this CPU's
   // generator speed, when each later chunk will be ready vs how much audio will have played by then; hold the start by
@@ -623,7 +730,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
     for (size_t j = k0 + 1; j + 1 < b.size(); j++) {
       int64_t ja, jxe, jz;
       window(j, &ja, &jxe, &jz);
-      ready += rate * (jz - ja);
+      ready += rate * (jz - ja + kFixedFrames);
       double played = ((b[j] - b[k0]) * (double)kHop - (double)from) / kSampleRate;
       worst = std::max(worst, ready - played);
     }
@@ -645,8 +752,12 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
     in.push_back(Ort::Value::CreateTensor<float>(impl_->mem, gwin.data(), gwin.size(), gs, 3));
     in.push_back(Ort::Value::CreateTensor<float>(impl_->mem, hwin.data(), hwin.size(), hs, 3));
     in.push_back(Ort::Value::CreateTensor<float>(impl_->mem, ref.data(), ref.size(), rshape, 2));
-    auto out = impl_->gen->Run(Ort::RunOptions{nullptr}, gin, in.data(), in.size(), &gout, 1);
-    if (k == 0) rate = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / W;  // s per window frame
+    // (a long sentence in one chunk grows the arena like a whole-model run: give that back)
+    auto out = impl_->gen->Run(W > 2 * kMaxChunk ? ShrinkingRunOptions() : Ort::RunOptions{nullptr}, gin, in.data(), in.size(), &gout, 1);
+    const double chunkSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (k == 0) rate = chunkSec / (W + kFixedFrames);
+    if (genRan_) LearnSpeed(chunkSec / (W + kFixedFrames));  // not a model's first run: that one is slow (see the warm-up)
+    if (trace) fprintf(stderr, "chunk %zu: frames %lld window %lld made in %.3fs\n", k, (long long)(e - s), (long long)W, chunkSec);
     const float* w = out[0].GetTensorData<float>();
     size_t wn = out[0].GetTensorTypeAndShapeInfo().GetElementCount();
     size_t y0 = (size_t)(s - a) * kHop, y1 = std::min(wn, (size_t)(xe - a) * kHop);
@@ -668,6 +779,19 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
       FadeIn(y.data() + from, n - from);
     }
     if (last) FadeOut(y.data() + from, n - from);
+    // The rest planned again at the speed just measured (the PC may be busier or freer than it was), when the plan needs a hold.
+    if (k == 0 && adapt && !last) {
+      planner.speed = rate * kPlanMargin;
+      const int64_t lead = started ? (int64_t)(from / kHop) : trimLead ? kLeadGuess : 0;
+      const double floor = headLeft(), now = std::max(planner.Hold(b, lead), floor);
+      if (now > 0.05) {
+        std::vector<int64_t> v{0, b[1]};
+        const double h = planner.MinHold(b[1], lead, &v, nullptr, floor);
+        if (h < now * 0.95 || (h <= now && v.size() < b.size())) b = v;  // a shorter wait, or the same with less work
+        if (trace) fprintf(stderr, "plan: hold %.2fs -> %.2fs, %zu chunks\n", now, std::min(h, now), b.size() - 1);
+      }
+    }
+    if (last) genRan_ = true;
     if (!onChunk(y.data() + from, n - from, firstOut ? holdFor(k, from) : 0.0) || last) return true;  // stopped, or done
     firstOut = false;
   }
@@ -735,7 +859,7 @@ bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<floa
       std::vector<float> pcm;
       // 2026-12-01: the streaming pair has no whole-sentence session (RunWhole on it crashed the engine at its "Hi." warm-up).
       auto collect = [&pcm](const float* p, size_t n, double) { pcm.insert(pcm.end(), p, p + n); return true; };
-      if (!(streaming_ ? RunStreaming(ids, style, speed, collect, true) : RunWhole(ids, style, speed, collect, true)))
+      if (!(streaming_ ? RunStreaming(ids, style, speed, collect, true, false, 0) : RunWhole(ids, style, speed, collect, true)))
         return false;
       double len = SoundingSeconds(pcm);
       if (len < bestLen) { bestLen = len; best.swap(pcm); }
@@ -755,7 +879,7 @@ bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<floa
 }
 
 bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
-                        std::string* err, const std::string& voice, bool trimLead, bool shortStyle) {
+                        std::string* err, const std::string& voice, bool trimLead, bool shortStyle, bool live, double headStart) {
   // Nothing speakable (e.g. the addon's "." preload ping that makes SAPI load a voice's model early): no audio at all,
   // so the ping doesn't hold up WoW's speech queue (it used to render ~0.9 s of near-silence).
   if (std::none_of(sentence.begin(), sentence.end(), [](char ch) { return std::isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80; }))
@@ -775,7 +899,7 @@ bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& s
   if (ids.size() > 510) ids.resize(510);  // PL-BERT position limit
   std::lock_guard<std::mutex> lk(runMutex_);
   try {
-    return streaming_ ? RunStreaming(ids, style, speed, onChunk, trimLead) : RunWhole(ids, style, speed, onChunk, trimLead);
+    return streaming_ ? RunStreaming(ids, style, speed, onChunk, trimLead, live, headStart) : RunWhole(ids, style, speed, onChunk, trimLead);
   } catch (const std::exception& e) {
     *err = std::string("onnxruntime: ") + e.what();
     return false;
@@ -794,7 +918,7 @@ bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& s
                         std::vector<float>* pcm, std::string* err, const std::string& voice, bool shortStyle) {
   pcm->clear();
   return Synthesize(sentence, style, speed, [pcm](const float* p, size_t n, double) { pcm->insert(pcm->end(), p, p + n); return true; },
-                    err, voice, false, shortStyle);
+                    err, voice, false, shortStyle, false, 0);
 }
 
 // ---- Model cache (2026-11-28: idle models are unloaded) ----
