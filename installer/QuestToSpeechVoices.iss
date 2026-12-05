@@ -2,7 +2,8 @@
 ;
 ; It installs the engine (the signed release package: st2sapi.dll, onnxruntime, espeak-ng and its data, engine.cer,
 ; install.ps1, licences) and the voices' small files (style files, model.txt, espeak.txt: installer\build\voices) to
-; C:\Program Files\StyleTTS2 Voices, where install.ps1 installs too; downloads the accent-group models (~160-190 MB
+; C:\Program Files\Quest To Speech by default (where install.ps1 installs too), or to the folder the player chooses on
+; a first install (the folder page; /DIR= for a silent one); downloads the accent-group models (~160-190 MB
 ; each) from Hugging Face (Source, at the commit Revision, each checked by its SHA-256), or takes them from a voices\
 ; folder beside the setup; then trusts engine.cer and registers the engine and one Windows voice per styles\<voice>
 ; folder (all of them anew, so the tokens always match the folders), as install.ps1 does, but in this script: no
@@ -25,10 +26,16 @@ AppPublisher={#Publisher}
 VersionInfoVersion={#Version}
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={uninstallexe}
-; install.ps1's folder, always: the setup and install.ps1 each find the other's install there.
+; install.ps1's folder by default (InitializeWizard: the old default, StyleTTS2 Voices, on some PCs): the setup and install.ps1 each find the other's install there. A first install asks
+; for the folder (the engine reads every path from the voices' registry values, so any folder does); a later setup
+; installs where the last one did, without asking (InitializeWizard holds /DIR= to that too). To move the voices:
+; uninstall, then install.
 DefaultDirName={commonpf64}\{#AppDirName}
-DisableDirPage=yes
-UsePreviousAppDir=no
+DisableDirPage=auto
+UsePreviousAppDir=yes
+; A local drive only: WoW loads the engine from there every time it starts.
+AllowUNCPath=no
+AllowNetworkDrive=no
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 PrivilegesRequired=admin
@@ -104,8 +111,9 @@ var
   VoiceDirs: TStringList;    { the voices (styles\<voice>) this setup installs }
   SmallDests: TStringList;   { every small file's Dest }
   Unlisted: TStringList;     { installed and not in this setup: 'models\<x>.onnx', 'styles\<voice>' }
-  VoicesInstalled: Boolean;  { models or voices in the install folder when the setup started }
+  VoicesInstalled: Boolean;  { models or voices in the install folder before this setup installs }
   Scanned: Boolean;
+  ScannedPath: String;       { the install folder Scan looked at: chosen anew on the folder page, it is scanned again }
   ModePage: TInputOptionWizardPage;
   Uninstalling: Boolean;  { the uninstaller was started from the mode page: the setup closes without asking }
   UninstallChoice: Integer;  { the mode page's Uninstall choice; -1 when there is no uninstaller }
@@ -114,9 +122,21 @@ var
   SourceLabel: TNewStaticText;  { on the installing page: where the model being installed comes from }
   DownloadingName, DownloadingCount: String;  { for DownloadProgress: "british", "2 of 9" }
 
+{ The install folder: the folder page's (the default, the last setup's or /DIR= until the player chooses there; it is
+  the app constant's folder once the setup installs), and the uninstaller's. }
 function AppPath: String;
 begin
-  Result := ExpandConstant('{commonpf64}\{#AppDirName}');
+  if IsUninstaller then Result := ExpandConstant('{app}')
+  else Result := WizardDirValue;
+end;
+
+{ Where the installed setup put the voices, as its uninstall entry has it; '' when no setup installed them. }
+function PreviousPath: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1',
+                         'Inno Setup: App Path', Result) then
+    Result := RemoveBackslashUnlessRoot(Result);
 end;
 
 function InstalledPath(Dest: String): String;
@@ -191,12 +211,15 @@ begin
   end;
 end;
 
-{ Whether the install folder has models or voices (by install.ps1 or a setup). }
+{ Whether the install folder has models or voices (by install.ps1 or a setup). Only beside the engine: a chosen
+  folder that happens to have a models or styles folder of something else is not an install, and nothing of it is
+  ever offered for removal. }
 function DetectVoices: Boolean;
 var
   Found: TFindRec;
 begin
   Result := False;
+  if not FileExists(AppPath + '\st2sapi.dll') then Exit;
   if FindFirst(AppPath + '\models\*.onnx', Found) then begin
     Result := True;
     FindClose(Found);
@@ -302,7 +325,8 @@ begin
 end;
 
 { What is installed in place of each file: the models' hashes from voices-installed.txt (when their size matches),
-  else hashed (the models a model at a time on a progress page when Page: a few seconds); the small files hashed. }
+  else hashed (the models a model at a time on a progress page when Page: a few seconds); the small files hashed.
+  Done once for an install folder: again when the folder page's choice changed it. }
 procedure Scan(ShowProgress: Boolean);
 var
   Manifest: TStringList;
@@ -310,8 +334,14 @@ var
   I, N, Size, Models: Integer;
   Page: TOutputProgressWizardPage;
 begin
-  if Scanned then Exit;
+  if Scanned and (CompareText(ScannedPath, AppPath) = 0) then Exit;
   Scanned := True;
+  ScannedPath := AppPath;
+  VoicesInstalled := DetectVoices;
+  for I := 0 to GetArrayLength(VoiceFiles) - 1 do begin
+    VoiceFiles[I].Installed := '';
+    VoiceFiles[I].InstalledSize := 0;
+  end;
   Manifest := TStringList.Create;
   try
     if FileExists(AppPath + '\' + ManifestName) then
@@ -475,18 +505,24 @@ begin
 end;
 
 procedure CreateModePage;
+var
+  Choices: Boolean;
 begin
-  { Voices installed and voices in this setup: update, full reinstall, uninstall. Otherwise (an engine-only setup, or
-    an install without voices) the page is there only to offer the uninstaller: install, uninstall. }
-  if CanChoose then begin
-    ModePage := CreateInputOptionPage(wpWelcome, 'Voices installed already',
+  { After the folder page (shown on a first install only), as it is about what the chosen folder holds.
+    Voices installed and voices in this setup: update, full reinstall, uninstall. Otherwise (an engine-only setup, or
+    an install without voices) the page is there only to offer the uninstaller: install, uninstall. Without an
+    uninstaller the folder can still be chosen, so the page is made with the first set of choices, and skipped
+    (ShouldSkipPage) unless the chosen folder has voices (install.ps1's). }
+  Choices := CanChoose or (UninstallerPath = '');
+  if Choices then begin
+    ModePage := CreateInputOptionPage(wpSelectDir, 'Voices installed already',
       'Update them, install them all again, or uninstall them?',
       'StyleTTS2 voices are installed on this PC already. The list below compares them with this setup''s.',
       True, False);
     ModePage.Add('Update: download only the models that changed or are new (recommended)');
     ModePage.Add('Full reinstall: remove every installed voice, then download all the models again');
   end else begin
-    ModePage := CreateInputOptionPage(wpWelcome, 'Installed already',
+    ModePage := CreateInputOptionPage(wpSelectDir, 'Installed already',
       'Install or update the voices, or uninstall?',
       'The StyleTTS2 voice engine is installed on this PC already.',
       True, False);
@@ -514,8 +550,8 @@ begin
   StatusMemo.ScrollBars := ssVertical;
   { /MODE=full and /KEEPOLD=1 for a silent install; an update that removes what it does not have otherwise (but a
     placeholder build, with only the models beside it, keeps them). }
-  if CanChoose then ModePage.Values[1] := CompareText(ExpandConstant('{param:Mode|update}'), 'full') = 0;
-  ModePage.Values[0] := not (CanChoose and ModePage.Values[1]);
+  if Choices then ModePage.Values[1] := CompareText(ExpandConstant('{param:Mode|update}'), 'full') = 0;
+  ModePage.Values[0] := not (Choices and ModePage.Values[1]);
   RemoveOldBox.Checked := (ExpandConstant('{param:KeepOld|0}') <> '1') and ({#Placeholder} = 0);
   ModeChanged(nil);
 end;
@@ -544,11 +580,41 @@ begin
   Result := True;
 end;
 
-procedure InitializeWizard;
+{ Whether a folder holds the old Spoken Players voicepack (its engine, spoken_voice.dll): its setup installs to
+  C:\Program Files\Quest To Speech too, with an espeak-ng-data and a licenses folder and an uninstaller of its own, so
+  the two must not share a folder (each would overwrite, and its uninstaller remove, the other's files). }
+function OldVoicepackIn(Folder: String): Boolean;
 begin
+  Result := FileExists(AddBackslash(Folder) + 'spoken_voice.dll');
+end;
+
+procedure InitializeWizard;
+var
+  Previous: String;
+begin
+  { A setup installed the voices already: this one installs there too, whatever /DIR= says (the folder page is not
+    shown), or the old folder's voices would be left behind, still on the disk and no longer in use. }
+  Previous := PreviousPath;
+  if (Previous <> '') and (CompareText(Previous, AppPath) <> 0) then begin
+    Log('Installed already in ' + Previous + ': installing there, not in ' + AppPath);
+    WizardForm.DirEdit.Text := Previous;
+  end;
+  { A first install, its folder not given: the default until v1.0.0 instead, if install.ps1 installed there (a setup's
+    install is Previous), or if the old Spoken Players voicepack is in today's default (see OldVoicepackIn). }
+  if (Previous = '') and (ExpandConstant('{param:DIR|}') = '') and
+     (FileExists(ExpandConstant('{commonpf64}\{#OldAppDirName}\st2sapi.dll')) or OldVoicepackIn(AppPath)) then
+    WizardForm.DirEdit.Text := ExpandConstant('{commonpf64}\{#OldAppDirName}');
   VoicesInstalled := DetectVoices;
   CreateModePage;
   CreateSourceLabel;
+end;
+
+{ On the mode page: where the voices are, and how to move them (a setup always installs where the last one did). }
+function FolderNote: String;
+begin
+  Result := 'Install folder: ' + AppPath;
+  if PreviousPath <> '' then
+    Result := Result + #13#10 + 'To move the voices to another folder: uninstall them, then run this setup again.';
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -565,6 +631,7 @@ begin
     RemoveOldBox.Visible := False;
     if VoicesInstalled then StatusMemo.Text := 'This setup holds no voices of its own: the installed voices are kept as they are.'
     else StatusMemo.Text := 'No voices are installed.';
+    StatusMemo.Text := StatusMemo.Text + #13#10#13#10 + FolderNote;
   end else if CurPageID = ModePage.ID then begin
     Scan(False);
     CountDownloads(False, Count, Bytes);
@@ -572,7 +639,7 @@ begin
     RemoveOldBox.Visible := Unlisted.Count > 0;
     StatusMemo.Text := 'Voice groups, compared with what is installed:' + #13#10 + StatusText('  ', #13#10) + #13#10 +
       'Update downloads ' + IntToStr(Count) + ' of the ' + IntToStr(FullCount) + ' models (' + MB(Bytes) +
-      '); a full reinstall downloads them all (' + MB(FullBytes) + ').';
+      '); a full reinstall downloads them all (' + MB(FullBytes) + ').' + #13#10#13#10 + FolderNote;
   end;
 end;
 
@@ -608,12 +675,17 @@ begin
     end;
 end;
 
-{ Next on the welcome page: what is installed, compared (hashing the models only when there is no record of them);
-  Install: WoW closed. }
+{ Next on the welcome page, and on the folder page (a first install, where the folder may have changed): what is
+  installed there, compared (hashing the models only when there is no record of them); Install: WoW closed. }
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
-  if CurPageID = wpWelcome then Scan(True)
+  if (CurPageID = wpSelectDir) and OldVoicepackIn(AppPath) then begin
+    SuppressibleMsgBox('The older Quest To Speech voicepack (Spoken Players voices) is installed in this folder. ' +
+                       'Please choose another folder for these voices.', mbError, MB_OK, IDOK);
+    Result := False;
+  end
+  else if (CurPageID = wpWelcome) or (CurPageID = wpSelectDir) then Scan(True)
   else if (CurPageID = ModePage.ID) and WantsUninstall then begin
     StartUninstaller;
     Result := False;
@@ -674,11 +746,26 @@ begin
   else Result := 'World of Warcraft still has the voices loaded. Close it, then run this setup again.';
 end;
 
-{ While a model downloads: how far it is, under the progress bar. }
+{ The progress bar while the models are fetched: the bytes of all the models to get (in KB: over 2 GB of them), those
+  already here counted whole. Setup uses the bar for its own files only, from empty again, once the models are in
+  place (the models are no [Files] entries). }
+var
+  ModelsBytes, ModelsDone: Int64;
+
+procedure ShowModelsProgress(Extra: Int64);
+begin
+  if ModelsBytes <= 0 then Exit;
+  WizardForm.ProgressGauge.Min := 0;
+  WizardForm.ProgressGauge.Max := ModelsBytes div 1024;
+  WizardForm.ProgressGauge.Position := (ModelsDone + Extra) div 1024;
+end;
+
+{ While a model downloads: how far it is, under the progress bar, and the bar itself. }
 function DownloadProgress(const Url, FileName: String; const Progress, ProgressMax: Int64): Boolean;
 var
   Text: String;
 begin
+  ShowModelsProgress(Progress);
   Text := 'Downloading the ' + DownloadingName + ' model (' + DownloadingCount + '): ' + IntToStr(Progress div 1048576);
   if ProgressMax > 0 then Text := Text + ' of ' + IntToStr(ProgressMax div 1048576);
   SourceLabel.Caption := Text + ' MB' + #13#10 + Url;
@@ -839,10 +926,16 @@ begin
   Scan(False);
   SetArrayLength(Pending, GetArrayLength(VoiceFiles));
   Count := 0;
+  ModelsBytes := 0;
+  ModelsDone := 0;
   for I := 0 to GetArrayLength(VoiceFiles) - 1 do begin
     Pending[I] := NeedsModel(I);
-    if Pending[I] then Count := Count + 1;
+    if Pending[I] then begin
+      Count := Count + 1;
+      ModelsBytes := ModelsBytes + VoiceFiles[I].Size;
+    end;
   end;
+  ShowModelsProgress(0);
   Index := 0;
   for I := 0 to GetArrayLength(VoiceFiles) - 1 do
     if Pending[I] then begin
@@ -851,6 +944,8 @@ begin
       DownloadingCount := IntToStr(Index) + ' of ' + IntToStr(Count);
       WizardForm.StatusLabel.Caption := 'Getting the voice models (' + DownloadingCount + ')...';
       if not StageModel(I) then Abort;
+      ModelsDone := ModelsDone + VoiceFiles[I].Size;
+      ShowModelsProgress(0);
     end;
 
   WizardForm.StatusLabel.Caption := 'Putting the voice models in place...';

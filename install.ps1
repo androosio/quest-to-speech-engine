@@ -7,7 +7,7 @@ Installs (or removes) the StyleTTS2 SAPI voices for testing. Run from an ADMIN P
   & "C:\Users\you\st2sapi_build\install.ps1" -Remove    # unregister and delete
 
 Copies out\ (or, from a release zip, the folder this script is in: engine DLL, onnxruntime, espeak-ng, model.onnx,
-models\<model>.onnx, styles\<model>\) to C:\Program Files\StyleTTS2 Voices,
+models\<model>.onnx, styles\<model>\) to C:\Program Files\Quest To Speech (see -App),
 registers the COM engine and one SAPI voice per styles\<model> folder (styles\<model>\model.txt = a shared group model): "StyleTTS2 <Model>" (token
 QuestToSpeech_st2_<model>), and, from voices-version.txt beside the voices (the setup installs one; tools/voices-info.py
 writes installer/voices-version.txt), one more: "Quest To Speech StyleTTS2 Voices <version> Engine <engine version>" (token
@@ -21,7 +21,9 @@ so it needs no PowerShell and also installs under Wine. Keep the two in step (th
                            # one voice per styles\<model> folder already in -App (all voices removed first, so the
                            # tokens always match the folders)
   install.ps1 -Unregister  # its uninstaller: the voices, the engine's COM class and the certificates, files kept
--App (default C:\Program Files\StyleTTS2 Voices) is the install folder; -LogFile records the run (a transcript).
+-App is the install folder (default: where the setup installed the voices, if it did and another folder was chosen
+there; else C:\Program Files\StyleTTS2 Voices, the default until v1.0.0, if the engine is there or the old Spoken
+Players voicepack is in today's default; else C:\Program Files\Quest To Speech); -LogFile records the run (a transcript).
 #>
 # -MaxModels: models the engine keeps loaded at once in a process (least recently used unloaded first; 0 = unlimited).
 #   Default (-1, not written to the tokens): auto, a tenth of the PC's RAM / ~200 MB per model, at least 2 (16 GB -> 8).
@@ -29,8 +31,18 @@ so it needs no PowerShell and also installs under Wine. Keep the two in step (th
 #   of the same length (WoW asks SAPI for 16 kHz, which caps voices at 8 kHz). WoW's master volume/mute and sound device don't apply.
 # -IdleMinutes: unload a model unused for this long (0 = never). Each loaded c5 model is ~195 MB in WoW; a reload ~0.55 s.
 param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
-      [switch]$Register, [switch]$Unregister, [string]$App = 'C:\Program Files\StyleTTS2 Voices', [string]$LogFile)
+      [switch]$Register, [switch]$Unregister, [string]$App, [string]$LogFile)
 $ErrorActionPreference = 'Stop'
+# The install folder: the setup's, as its uninstall entry has it (the player may have chosen another folder there; its
+# AppGuid is in installer/common.iss), so this script and the setup still find each other's install.
+if (-not $App) {
+    $setup = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D437CA1B-0875-4AA4-B32C-EB24E62D3A51}_is1' -ErrorAction SilentlyContinue
+    $App = if ($setup -and $setup.'Inno Setup: App Path') { $setup.'Inno Setup: App Path'.TrimEnd('\') } else { 'C:\Program Files\Quest To Speech' }
+    # As the setup's InitializeWizard: the default until v1.0.0 where the engine already is, or where the old Spoken
+    # Players voicepack (spoken_voice.dll) has today's default.
+    $old = 'C:\Program Files\StyleTTS2 Voices'
+    if (-not ($setup -and $setup.'Inno Setup: App Path') -and ((Test-Path "$old\st2sapi.dll") -or (Test-Path "$App\spoken_voice.dll"))) { $App = $old }
+}
 # Started from a PowerShell 7 window, Windows PowerShell inherits its module path, loads the wrong security module and
 # has no Cert: drive: its own modules only.
 if ($PSVersionTable.PSVersion.Major -le 5) { $env:PSModulePath = "$PSHOME\Modules;$env:ProgramFiles\WindowsPowerShell\Modules" }

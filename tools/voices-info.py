@@ -17,7 +17,7 @@ voices-info.txt (committed; tools/Build-Installer.ps1 reads it) has one line per
                                            by the setup, installed as models\\<model>.interj
 
 The setup installs them as install.ps1 expects: models\\<model>.onnx (+ .interj) and styles\\<voice>\\<file> in
-C:\\Program Files\\StyleTTS2 Voices, one Windows voice per styles\\<voice> folder.
+C:\\Program Files\\Quest To Speech, one Windows voice per styles\\<voice> folder.
 
 VOICES is either that layout or install.ps1's (models\\ and styles\\, as st2sapi_build\\out): there, a voice's group is
 the model its model.txt names. --stage DIR also copies everything into DIR in the Hugging Face layout, ready to upload
