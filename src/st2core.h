@@ -53,9 +53,13 @@ class Engine {
   // shortStyle (2026-11-30): `style` is the speaker's SHORT style (<N>_short.bin, mean style of its short training clips;
   // the caller passes it for a LoneShort sentence on an Interj model). Only then is a lone bare interjection spoken, and
   // only one the model was trained on that sounds right (see SpokenBare in st2core.cpp); without it every lone bare one is silent.
+  // live (2026-12-05): the chunks are heard as they come. False (the caller collects the sentence first, e.g. for an effect):
+  // a streaming model makes it in one chunk, which is less work. headStart: seconds until playback could start at the
+  // earliest (a prefetched sentence, while the one before it plays): the chunks are planned to be ready from then on.
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
-                  std::string* err, const std::string& voice = "en-us", bool trimLead = false, bool shortStyle = false);
-  // Whole sentence into *pcm (warm-up, tests).
+                  std::string* err, const std::string& voice = "en-us", bool trimLead = false, bool shortStyle = false, bool live = true,
+                  double headStart = 0);
+  // Whole sentence into *pcm (warm-up, tests): nobody hears it as it is made, so a streaming model makes it in one chunk.
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
                   std::vector<float>* pcm, std::string* err, const std::string& voice = "en-us", bool shortStyle = false);
   bool Streaming() const { return streaming_; }
@@ -80,11 +84,12 @@ class Engine {
   bool SynthesizeShort(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
                        std::string* err, const std::string& voice);
   bool RunWhole(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead);
-  bool RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead);
+  bool RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   bool hasNoise_ = false, hasMix_ = false, streaming_ = false;
   bool interj_ = false;
+  bool genRan_ = false;  // the streaming generator has run once (its first run is slow and not a measure of this PC's speed)
   bool hasDur_ = false;  // 2026-11-28: the graph also outputs per-token durations "dur" (models exported since then)
   double lastFrontSec_ = 0;
   float mixAlpha_ = 0.3f, mixBeta_ = 0.7f;

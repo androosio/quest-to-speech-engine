@@ -76,6 +76,88 @@ static int MultiModel(char** argv, int threads) {
   return 0;
 }
 
+// ST2_LINE=1 (2026-12-05): one line as the game reads it, timed in real time (a model of st2sapi.cpp's flow, to measure a slow
+// PC without the game). The addon asks for a sentence a piece: the first is made live ({trim}); when the client reports it
+// started (Speak returned), the rest go to a prefetch worker, one after the other; each next piece is asked for when the one
+// before has played (Speak's return + its length) and is taken from the cache, joined while it is being made, or made live.
+// Prints, per sentence, how long after the audio before it ended it starts, and the gaps inside it.
+// ST2_OLD_WAIT=1: a piece being prefetched is waited for to its end (the engine before 2026-12-05; with ST2_FIXED_PLAN=1).
+#include <condition_variable>
+#include <mutex>
+static int LineSim(std::shared_ptr<st2::Engine> eng, const std::vector<std::string>& sents, const std::vector<float>& style, const char* voice) {
+  using Clock = std::chrono::steady_clock;
+  const auto T0 = Clock::now();
+  auto now = [&] { return std::chrono::duration<double>(Clock::now() - T0).count(); };
+  auto sleepUntil = [&](double t) { double d = t - now(); if (d > 0) std::this_thread::sleep_for(std::chrono::duration<double>(d)); };
+  const bool oldWait = getenv("ST2_OLD_WAIT") != nullptr;
+  struct Flight { std::vector<double> ready, len; double holdUntil = 0; bool finished = false; };
+  const size_t N = sents.size();
+  std::mutex m; std::condition_variable cv;
+  std::vector<Flight> fl(N); std::vector<int> state(N, 0);  // 0 queued, 1 being made, 2 made, 3 taken over
+  double due = 0; bool go = false, quit = false; int live = 0; std::string err;
+  auto make = [&](size_t k, bool trim, double head) {  // fills fl[k] as the chunks come
+    eng->Synthesize(sents[k], style, 1.0f, [&](const float*, size_t n, double hold) {
+      std::lock_guard<std::mutex> lk(m);
+      if (fl[k].ready.empty()) fl[k].holdUntil = now() + hold;
+      fl[k].ready.push_back(now()); fl[k].len.push_back(n / (double)st2::kSampleRate);
+      cv.notify_all(); return true; }, &err, voice, trim, false, true, head);
+    std::lock_guard<std::mutex> lk(m); fl[k].finished = true; cv.notify_all();
+  };
+  std::thread worker([&] {
+    for (size_t k = 1; k < N; k++) {
+      double head;
+      {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&] { return quit || (go && live == 0); });
+        if (quit) return;
+        if (state[k] != 0) continue;
+        state[k] = 1; head = std::max(0.0, due - now());
+      }
+      make(k, false, head);
+      std::lock_guard<std::mutex> lk(m);
+      double len = 0; for (double d : fl[k].len) len += d;
+      due = std::max(due, fl[k].holdUntil) + len; state[k] = 2;
+    }
+  });
+  double audioEnd = 0, firstAudio = 0, waits = 0, gaps = 0, audio = 0, asked = 0;
+  for (size_t k = 0; k < N; k++) {
+    const double q = now(); int how;
+    {
+      std::unique_lock<std::mutex> lk(m);
+      how = k == 0 ? 0 : state[k];
+      if (how == 0) { state[k] = 3; live++; }
+    }
+    if (how == 0) { make(k, k == 0, 0); std::lock_guard<std::mutex> lk(m); live--; cv.notify_all(); }
+    else { std::unique_lock<std::mutex> lk(m); cv.wait(lk, [&] { return fl[k].finished; }); }
+    const double ret = now();  // Speak returns: the client starts playing its (silent) stream
+    // When each chunk could be played: when it was ready, not before the piece was asked for; a prefetched piece that was
+    // waited for whole (the old engine), when it was all made.
+    const Flight& f = fl[k];
+    double play = 0, gap = 0, len = 0, start = 0;
+    for (size_t i = 0; i < f.ready.size(); i++) {
+      double a = std::max(q, how == 1 && oldWait ? ret : f.ready[i]);
+      if (i == 0) { start = how == 2 ? a : std::max(a, f.holdUntil); play = start; }
+      else if (a > play) { gap += a - play; play = a; }
+      play += f.len[i]; len += f.len[i];
+    }
+    static const char* names[] = {"made live", "joined while made", "from the cache"};
+    printf("  sentence %zu: asked %5.2fs  starts %5.2fs  (%.2fs after the audio before it, %.2fs after asking)  gaps inside %.2fs  %4.1fs audio  %zu chunks  %s\n",
+           k + 1, q, start, start - audioEnd, start - q, gap, len, f.ready.size(), names[how]);
+    if (k == 0) firstAudio = start; else waits += start - audioEnd;
+    gaps += gap; audio += len; audioEnd = play; asked = q;
+    if (k == 0) { std::lock_guard<std::mutex> lk(m); due = ret + len; go = true; cv.notify_all(); }
+    // The client reports the piece finished and the addon asks for the next: after a silent stream as long as the speech
+    // (the old engine), or as long as what is left of it to play, + 0.17 s (st2sapi.cpp).
+    sleepUntil(oldWait ? std::max(ret + len, play) : std::max(ret, play) + 0.17);
+  }
+  { std::lock_guard<std::mutex> lk(m); quit = true; cv.notify_all(); }
+  worker.join();
+  printf("line: first audio %.2fs  silence between sentences %.2fs  gaps inside sentences %.2fs  line over at %.2fs for %.1fs audio\n",
+         firstAudio, waits, gaps, audioEnd, audio);
+  (void)asked;
+  return 0;
+}
+
 int main(int argc, char** argv) {
   std::string err;
   if (argc >= 4 && !strcmp(argv[1], "--phonemes")) {
@@ -110,6 +192,11 @@ int main(int argc, char** argv) {
   if (const char* e = getenv("ST2_FX")) { char k[32] = {0}; double fa = 0, fb = 0, fc = 0; if (sscanf(e, "%31s %lf %lf %lf", k, &fa, &fb, &fc) >= 1) fx = st2fx::Parse(k, fa, fb, fc); }
   double syn = 0, first = -1;
   std::vector<std::string> sents = st2::SplitSentences(argv[5]);
+  // ST2_PRIME=1 (2026-12-05): the first sentence made once before the timed run, as chunks, so the engine knows this PC's
+  // generator speed as it does in a game after its first line (the adaptive chunk plan starts from it).
+  if (getenv("ST2_PRIME") && !sents.empty())
+    eng->Synthesize(sents[0], style, 1.0f, [](const float*, size_t, double) { return true; }, &err, argc > 7 ? argv[7] : "en-us");
+  if (getenv("ST2_LINE")) { printf("load %.2fs\n", load); return LineSim(eng, sents, style, argc > 7 ? argv[7] : "en-us"); }
   for (size_t si = 0; si < sents.size(); si++) {
     const std::string& s = sents[si];
     auto a = std::chrono::steady_clock::now();
@@ -122,7 +209,8 @@ int main(int argc, char** argv) {
     if (!ok) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     double dt = firstChunk + hold;  // time to first audio incl. the anti-gap hold (= whole sentence when not streaming)
     if (first < 0) first = dt;
-    if (getenv("ST2_PER_SENTENCE")) printf("  first audio %5.2fs (front %.2fs, hold %.2fs)  %3zu chars  %4.1fs audio  %s\n", dt, eng->LastFrontSec(), hold, s.size(), pcm.size() / (double)st2::kSampleRate, s.c_str());
+    double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();  // the whole sentence made
+    if (getenv("ST2_PER_SENTENCE")) printf("  first audio %5.2fs (front %.2fs, hold %.2fs)  made in %5.2fs  %3zu chars  %4.1fs audio  %s\n", dt, eng->LastFrontSec(), hold, total, s.size(), pcm.size() / (double)st2::kSampleRate, s.c_str());
     syn += dt;
     if (fx.Any()) { st2fx::Fx pf = fx; pf.shout = st2fx::EndsInBang(s); pcm = tail.Process(pf, pcm, st2::kSampleRate); auto pause = tail.Process({}, std::vector<float>(st2::kSampleRate / 8, 0.f), st2::kSampleRate);
       all.insert(all.end(), pcm.begin(), pcm.end()); all.insert(all.end(), pause.begin(), pause.end()); continue; }
