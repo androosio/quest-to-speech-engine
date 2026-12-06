@@ -1,5 +1,5 @@
 # voices-info: every file of the voice models the setup installs, as published on Hugging Face.
-# Written by tools/voices-info.py (local Quest To Speech); read by tools/Build-Installer.ps1. Do not edit by hand.
+# Written by tools/voices-info.py (hf androosio/quest-to-speech-voices at 6de3a5b5da2d4022bad1f7c2d4d87296145b1a3b); read by tools/Build-Installer.ps1. Do not edit by hand.
 # <sha256> <size> <path in the repository: <group>/<model>.onnx (+ .interj), <group>/styles/<voice>/<file>>
 6668f810d2543e85fce00e36eb235caad666d721000ee7d78d2ebaaec6bc9740 140761908 american_brash_v2/american_brash_v2.front.onnx
 4628c8218073c27d015afce35d0414e864d6ac3faf1039fed1290bbe644d71fe 21669721 american_brash_v2/american_brash_v2.gen.onnx
