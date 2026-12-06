@@ -190,8 +190,36 @@ int main(int argc, char** argv) {
   // into the next one, as the SAPI engine does (st2fx.h).
   st2fx::Fx fx; st2fx::FxTail tail;
   if (const char* e = getenv("ST2_FX")) { char k[32] = {0}; double fa = 0, fb = 0, fc = 0; if (sscanf(e, "%31s %lf %lf %lf", k, &fa, &fb, &fc) >= 1) fx = st2fx::Parse(k, fa, fb, fc); }
+  // Expressiveness test (2026-12-05): ST2_MIX="alpha,beta" (default 0.3,0.7), ST2_NOISE=<diffusion noise scale> (default 1),
+  // ST2_SEED=<n> (fixes the diffusion's starting noise only: the graphs have random ops of their own, so takes still differ), ST2_SHOUT=<N>_shout.bin + ST2_SHOUTBLEND=0-1: a sentence
+  // ending in "!" gets that share of the shout style, as the SAPI engine's ShoutBlend does.
+  if (const char* e = getenv("ST2_MIX")) { float a = 0.3f, b = 0.7f; if (sscanf(e, "%f,%f", &a, &b) == 2) eng->SetMix(a, b); }
+  if (const char* e = getenv("ST2_NOISE")) eng->SetNoiseScale((float)atof(e));
+  if (const char* e = getenv("ST2_SEED")) eng->Seed((uint32_t)strtoul(e, nullptr, 10));
+  // ST2_LIVELY=<N>_lively.bin + ST2_LIVELYBLEND=0-1 (2026-12-05, default 0.5): mixed into the calm style first, as the SAPI engine's LivelyBlend.
+  if (const char* e = getenv("ST2_LIVELY")) {
+    std::vector<float> lv;
+    if (!st2::LoadStyle(e, &lv, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    const float w = getenv("ST2_LIVELYBLEND") ? (float)atof(getenv("ST2_LIVELYBLEND")) : 0.5f;
+    for (size_t i = 0; i < style.size() && i < lv.size(); i++) style[i] = (1 - w) * style[i] + w * lv[i];
+  }
+  std::vector<float> shoutSt;
+  const float shoutBlend = getenv("ST2_SHOUTBLEND") ? (float)atof(getenv("ST2_SHOUTBLEND")) : 0.f;
+  if (getenv("ST2_SHOUT") && !st2::LoadStyle(getenv("ST2_SHOUT"), &shoutSt, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+  // ST2_SHOUTSTRONG=0-1 (2026-12-05): graded shouts, st2::ShoutShare(sentence, ST2_SHOUTBLEND, ST2_SHOUTSTRONG) per sentence.
+  const float shoutStrong = getenv("ST2_SHOUTSTRONG") ? (float)atof(getenv("ST2_SHOUTSTRONG")) : shoutBlend;
+  auto styleFor = [&](const std::string& s) {
+    const float w = shoutSt.size() == style.size() ? st2::ShoutShare(s, shoutBlend, shoutStrong) : 0.f;
+    if (w <= 0) return style;
+    std::vector<float> st = style;
+    for (size_t i = 0; i < style.size(); i++) st[i] = (1 - w) * style[i] + w * shoutSt[i];
+    return st;
+  };
   double syn = 0, first = -1;
   std::vector<std::string> sents = st2::SplitSentences(argv[5]);
+  // Short-sentence check (2026-12-05): ST2_NOSPLIT=1 synthesises the whole text as ONE piece (what joining a short sentence to the
+  // next would give); ST2_EACH=1 also writes every sentence to <out minus .wav>_<n>.wav (one model load for many test sentences).
+  if (getenv("ST2_NOSPLIT")) sents = {argv[5]};
   // ST2_PRIME=1 (2026-12-05): the first sentence made once before the timed run, as chunks, so the engine knows this PC's
   // generator speed as it does in a game after its first line (the adaptive chunk plan starts from it).
   if (getenv("ST2_PRIME") && !sents.empty())
@@ -203,7 +231,8 @@ int main(int argc, char** argv) {
     double firstChunk = -1; pcm.clear();
     double hold = 0;
     const bool useShort = !shortSt.empty() && eng->Interj() && st2::LoneShort(s);
-    bool ok = eng->Synthesize(s, useShort ? shortSt : style, getenv("ST2_SPEED") ? (float)atof(getenv("ST2_SPEED")) : 1.0f, [&](const float* x, size_t n, double h) {
+    if (getenv("ST2_DEBUG_SHOUT")) fprintf(stderr, "shout %.2f: %s\n", shoutSt.empty() ? 0.f : st2::ShoutShare(s, shoutBlend, shoutStrong), s.c_str());
+    bool ok = eng->Synthesize(s, useShort ? shortSt : styleFor(s), getenv("ST2_SPEED") ? (float)atof(getenv("ST2_SPEED")) : 1.0f, [&](const float* x, size_t n, double h) {
       if (firstChunk < 0) { firstChunk = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); hold = h; }
       pcm.insert(pcm.end(), x, x + n); return true; }, &err, argc > 7 ? argv[7] : "en-us", getenv("ST2_TRIM") != nullptr && first < 0, useShort);
     if (!ok) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
@@ -214,6 +243,7 @@ int main(int argc, char** argv) {
     syn += dt;
     if (fx.Any()) { st2fx::Fx pf = fx; pf.shout = st2fx::EndsInBang(s); pcm = tail.Process(pf, pcm, st2::kSampleRate); auto pause = tail.Process({}, std::vector<float>(st2::kSampleRate / 8, 0.f), st2::kSampleRate);
       all.insert(all.end(), pcm.begin(), pcm.end()); all.insert(all.end(), pause.begin(), pause.end()); continue; }
+    if (getenv("ST2_EACH")) { std::string o = argv[4]; o = o.substr(0, o.size() - 4) + "_" + std::to_string(si + 1) + ".wav"; WriteWav(o, pcm); }
     all.insert(all.end(), pcm.begin(), pcm.end());
     all.insert(all.end(), st2::kSampleRate / 8, 0.f);  // short pause between sentences
   }

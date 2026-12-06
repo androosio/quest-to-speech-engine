@@ -28,6 +28,12 @@ std::string Phonemize(const std::string& utf8Text, const std::string& voice = "e
 // st2core.cpp). On an Interj model it gets the speaker's short style (<N>_short.bin) when there is one; every other line,
 // however short, uses the calm style (owner blind tests 2026-11-30: the short style is duller on real words).
 bool LoneShort(const std::string& sentence);
+// 2026-12-05 (players: 'shouted lines are too tame'; ShoutBlend went 50 -> 20 on 2026-11-30 because quest text full of "!" sounded
+// like two people): the share of the shout style for a sentence. Not ending in '!': 0. A plain exclaimed sentence: base (ShoutBlend).
+// A clear shout: strong, when the sentence is 4 words or fewer ("Run!", "Get down!", "To arms!"), has an ALL-CAPS word of 2+ letters
+// ("RUN!", "ADVENTURER!"; not "I", "OK") or "!!"; a short one opening with a greeting, thanks, praise or reply word
+// ("Welcome, welcome!", "Thank you!", "I'm OK!") stays at base.
+float ShoutShare(const std::string& sentence, float base, float strong);
 std::vector<int64_t> Tokenize(const std::string& phonemes);       // TextCleaner ids with leading 0
 std::vector<std::string> SplitSentences(const std::string& text);  // streaming units (long ones split at commas)
 
@@ -72,6 +78,10 @@ class Engine {
   double LastFrontSec() const { return lastFrontSec_; }  // front-graph time of the last streamed sentence (diagnostics)
   // Share of the text-predicted (diffusion) style: alpha = timbre, beta = prosody. 0.3 / 0.7 = the renders the user liked.
   void SetMix(float alpha, float beta) { mixAlpha_ = alpha; mixBeta_ = beta; }
+  // 2026-12-05 expressiveness test: scale of the diffusion's starting noise (1 = plain N(0,1)), and a fixed seed for it (the
+  // graphs have random ops of their own, so a seeded take is still not repeatable).
+  void SetNoiseScale(float s) { noiseScale_ = s; }
+  void Seed(uint32_t s) { rng_.seed(s); }
 
   // Streaming chunk plan, in generator frames (1 frame = 300 samples = 12.5 ms): the first chunk is small for a fast
   // start, then chunks grow so the overlap costs less. kContext frames each side give the convolutions their receptive
@@ -83,8 +93,13 @@ class Engine {
  private:
   bool SynthesizeShort(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
                        std::string* err, const std::string& voice);
-  bool RunWhole(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead);
-  bool RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart);
+  bool RunWhole(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead,
+                std::vector<int64_t>* durOut = nullptr);
+  bool RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart,
+                    std::vector<int64_t>* durOut = nullptr);  // durOut: the per-token durations (SynthesizeInContext)
+  // 2026-12-05: a short sentence on a v2 model, said with a carrier sentence after it and cut at its own end (see st2core.cpp).
+  bool SynthesizeInContext(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
+                           const std::string& voice, bool trimLead, bool live, double headStart);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   bool hasNoise_ = false, hasMix_ = false, streaming_ = false;
@@ -92,7 +107,7 @@ class Engine {
   bool genRan_ = false;  // the streaming generator has run once (its first run is slow and not a measure of this PC's speed)
   bool hasDur_ = false;  // 2026-11-28: the graph also outputs per-token durations "dur" (models exported since then)
   double lastFrontSec_ = 0;
-  float mixAlpha_ = 0.3f, mixBeta_ = 0.7f;
+  float mixAlpha_ = 0.3f, mixBeta_ = 0.7f, noiseScale_ = 1.f;
   std::mutex runMutex_;
   std::mt19937 rng_{std::random_device{}()};
 };

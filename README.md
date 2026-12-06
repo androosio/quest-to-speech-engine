@@ -34,12 +34,15 @@ understands these codes at the start of the text:
 | `{u:N}` | ignored; makes every request unique, because WoW replays an identical request (voice, text, rate) from its own cache, which direct playback leaves silent |
 | `{stop}` | stop the line the engine is playing itself (direct playback) with a short fade; the addon sends it silently |
 
+A short sentence (under 8 letters) on a v2 model is said with a carrier sentence after it and cut at its own end with the model's
+per-token durations (2026-12-05: alone, "Sit, sit." came out "Z said"; 27 voices x 22 short sentences, Whisper: 88% -> 96% right).
+
 A text with nothing speakable (`{sp:0}.`) renders no audio: the addon uses it to load a voice's model early.
 
 ## Voice token values (written by install.ps1)
 
 `ModelPath`, `StyleDir`, `DataDir`, `EspeakVoice` (en-us; en-029 for trolls), `Threads` (0 = physical cores - 2,
-clamped to 2-8; with 4 cores or fewer, one per core when the cores run two threads each, else all but one), `ShoutBlend` (0-100, shout style mixed into sentences ending in "!"), `Streaming` (0/1, default 1:
+clamped to 2-8; with 4 cores or fewer, one per core when the cores run two threads each, else all but one), `ShoutBlend` (0-100, shout style mixed into sentences ending in "!"), `ShoutStrong` (0-100, default 80: the share for a clear shout, 4 words or fewer and not a greeting/thanks/praise/reply, an ALL-CAPS word or "!!"), `LivelyBlend` (0-100, default 50: the speaker's `<N>_lively.bin` mixed into its calm style; `lively.txt` in the style folder, "<speaker> <0-100>" per line, overrides it per voice), `Streaming` (0/1, default 1:
 used when the `.front.onnx` + `.gen.onnx` pair is installed), `DirectPlayback` (0/1, default 1: in WoW the engine
 plays its own 24 kHz audio through WASAPI and hands WoW silence of the same length, because WoW asks SAPI for 16 kHz;
 WoW's master volume, mute and sound device then don't apply; WASAPI failure falls back to the normal path).

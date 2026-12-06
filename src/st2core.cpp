@@ -249,6 +249,31 @@ static const int kMinSentenceLetters = 8;  // ASCII letters and digits
 // top-up models (topup_ab / topup_abc pages) found it duller with artifacts at the end on real words and phrases: the calm
 // style is as good on single words and much better on 2-3 word lines. PLAN.md 2026-11-30 (option 1).
 static bool SpokenBare(const std::string& s);
+float ShoutShare(const std::string& s, float base, float strong) {
+  size_t e = s.find_last_not_of(" \t\r\n\"')");
+  if (e == std::string::npos || s[e] != '!') return 0.f;
+  if (strong <= base) return base;
+  if (s.find("!!") != std::string::npos) return strong;
+  int words = 0; bool caps = false; std::string w;
+  auto flush = [&] {
+    if (w.empty()) return;
+    words++;
+    int up = 0, lo = 0; for (unsigned char ch : w) { up += std::isupper(ch) ? 1 : 0; lo += std::islower(ch) ? 1 : 0; }
+    if (up >= 2 && lo == 0 && w != "OK") caps = true;
+    w.clear();
+  };
+  std::string first;
+  for (unsigned char ch : s) { if (std::isalpha(ch) || ch == '\'') w += (char)ch; else { if (first.empty() && !w.empty()) first = w; flush(); } }
+  if (first.empty()) first = w;
+  flush();
+  if (caps) return strong;
+  // A short greeting, thanks, praise or reply is excited, not shouted ("Welcome, welcome!", "Thank you!", "Excellent!", "I'm OK!").
+  static const std::regex gentle("hello|hi|hey|welcome|greetings|thanks?|wonderful|excellent|splendid|marvelous|great|good|well|"
+                                 "oh|ah|aha|yes|yay|hooray|indeed|congratulations|farewell|goodbye|bye|cheers|i|i'm|you're|we're|"
+                                 "it's|that's|what|how|my|so|perfect|amazing|finally|of", std::regex::icase | std::regex::ECMAScript);
+  return (words <= 4 && !std::regex_match(first, gentle)) ? strong : base;
+}
+
 bool LoneShort(const std::string& s) {
   return std::any_of(s.begin(), s.end(), [](unsigned char ch) { return std::isalpha(ch); }) && SpokenBare(s);
 }
@@ -481,10 +506,10 @@ struct FrontInputs {
   std::vector<const char*> names{"tokens", "style", "speed"};
 };
 static void MakeInputs(FrontInputs& f, const Ort::MemoryInfo& mem, const std::vector<int64_t>& ids, const std::vector<float>& style,
-                       float speed, bool hasMix, float ma, float mb, bool hasNoise, std::mt19937& rng) {
+                       float speed, bool hasMix, float ma, float mb, bool hasNoise, float noiseScale, std::mt19937& rng) {
   f.ids = ids; f.sty = style; f.sp = {speed}; f.mix = {ma, mb}; f.noise.resize(kStyleDim);
   std::normal_distribution<float> nd(0.f, 1.f);
-  for (auto& x : f.noise) x = nd(rng);
+  for (auto& x : f.noise) x = noiseScale * nd(rng);
   f.tshape[0] = 1; f.tshape[1] = (int64_t)f.ids.size();
   f.in.push_back(Ort::Value::CreateTensor<int64_t>(mem, f.ids.data(), f.ids.size(), f.tshape, 2));
   f.in.push_back(Ort::Value::CreateTensor<float>(mem, f.sty.data(), f.sty.size(), f.sshape, 2));
@@ -548,9 +573,10 @@ static Ort::RunOptions ShrinkingRunOptions() {
   return ro;
 }
 
-bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead) {
+bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead,
+                      std::vector<int64_t>* durOut) {
   FrontInputs f;
-  MakeInputs(f, impl_->mem, ids, style, speed, hasMix_, mixAlpha_, mixBeta_, hasNoise_, rng_);
+  MakeInputs(f, impl_->mem, ids, style, speed, hasMix_, mixAlpha_, mixBeta_, hasNoise_, noiseScale_, rng_);
   const char* outNames[2] = {"wav", "dur"};
   auto out = impl_->whole->Run(ShrinkingRunOptions(), f.names.data(), f.in.data(), f.in.size(), outNames, hasDur_ ? 2 : 1);
   const float* w = out[0].GetTensorData<float>();
@@ -559,6 +585,7 @@ bool Engine::RunWhole(const std::vector<int64_t>& ids, const std::vector<float>&
   // ST2_NO_ENDCUT=1 (tests, 2026-11-30): no end cut; prints where it would have cut ("endcut_keep <samples after the lead trim>").
   const bool noCut = getenv("ST2_NO_ENDCUT") != nullptr;
   size_t nCut = 0;
+  if (hasDur_ && durOut) durOut->assign(out[1].GetTensorData<int64_t>(), out[1].GetTensorData<int64_t>() + out[1].GetTensorTypeAndShapeInfo().GetElementCount());
   if (hasDur_ && FindEndCut(ids, out[1].GetTensorData<int64_t>(), out[1].GetTensorTypeAndShapeInfo().GetElementCount(), &ec))
     nCut = std::min(n, (size_t)ec.keep * (n / (size_t)ec.total));  // samples per duration frame = len // sum(dur), as Python
   if (nCut && !noCut) n = nCut;
@@ -653,11 +680,12 @@ struct ChunkPlanner {
 // live: someone hears the chunks as they come. Else (a warm-up, an effect voice, a short sentence's tries) the sentence is one
 // chunk: no overlap to compute twice. headStart: seconds from this call before which playback can't start anyway (a prefetched
 // sentence: the one before it is still playing): the plan may use that time, down to one chunk when the whole sentence fits in it.
-bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart) {
+bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart,
+                          std::vector<int64_t>* durOut) {
   const auto tCall = std::chrono::steady_clock::now();
   auto headLeft = [&] { return std::max(0.0, headStart - std::chrono::duration<double>(std::chrono::steady_clock::now() - tCall).count()); };
   FrontInputs f;
-  MakeInputs(f, impl_->mem, ids, style, speed, hasMix_, mixAlpha_, mixBeta_, hasNoise_, rng_);
+  MakeInputs(f, impl_->mem, ids, style, speed, hasMix_, mixAlpha_, mixBeta_, hasNoise_, noiseScale_, rng_);
   const char* fout[4] = {"gx", "har", "ref", "dur"};
   auto tFront = std::chrono::steady_clock::now();
   auto fr = impl_->front->Run(ShrinkingRunOptions(), f.names.data(), f.in.data(), f.in.size(), fout, hasDur_ ? 4 : 3);
@@ -675,6 +703,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
   int64_t Fe = F;
   bool endCut = false;
   EndCut ec;
+  if (hasDur_ && durOut) durOut->assign(fr[3].GetTensorData<int64_t>(), fr[3].GetTensorData<int64_t>() + fr[3].GetTensorTypeAndShapeInfo().GetElementCount());
   if (hasDur_ && FindEndCut(ids, fr[3].GetTensorData<int64_t>(), fr[3].GetTensorTypeAndShapeInfo().GetElementCount(), &ec) &&
       F / ec.total > 0) {
     Fe = std::min(F, ec.keep * (F / ec.total));
@@ -892,7 +921,21 @@ bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& s
       !(interj_ && shortStyle && SpokenBare(sentence)))
     return true;
   // (Not a long line with few ASCII letters, e.g. one in another script: that is no short sentence, and four tries of it take long.)
-  if (letters < kMinSentenceLetters && !interj_ && sentence.size() < 64) return SynthesizeShort(sentence, style, speed, onChunk, err, voice);
+  // ST2_V2SHORT=1 (2026-12-05 short-sentence check): the v2 (interj) models take short sentences through SynthesizeShort too.
+  if (letters < kMinSentenceLetters && (!interj_ || getenv("ST2_V2SHORT")) && sentence.size() < 64) return SynthesizeShort(sentence, style, speed, onChunk, err, voice);
+  // 2026-12-05 short-sentence check (voicepack-v2/short_check*.py, 27 voices x 22 sentences, Whisper): a lone short sentence on the
+  // v2 models is often garbled ('Sit, sit.' -> 'Z said' 31% right, 'Hurry!' 72%, 'Hello!' 76%); said joined to the next sentence it is
+  // right 95% of the time. So it is said with a carrier sentence after it and cut at its own end: it keeps its own piece, pause and
+  // style. ST2_NO_CONTEXT=1 (tests): the old way.
+  if (letters < kMinSentenceLetters && interj_ && sentence.size() < 64 && !getenv("ST2_NO_CONTEXT")) {
+    std::lock_guard<std::mutex> lk(runMutex_);
+    try {
+      return SynthesizeInContext(sentence, style, speed, onChunk, voice, trimLead, live, headStart);
+    } catch (const std::exception& e) {
+      *err = std::string("onnxruntime: ") + e.what();
+      return false;
+    }
+  }
   std::vector<int64_t> ids = Tokenize(Phonemize(sentence, voice, interj_));
   if (getenv("ST2_DEBUG_PHON")) fprintf(stderr, "phon[%s]: %s\n", interj_ ? "interj" : "espeak", Phonemize(sentence, voice, interj_).c_str());
   if (ids.size() < 2) return true;
@@ -904,6 +947,46 @@ bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& s
     *err = std::string("onnxruntime: ") + e.what();
     return false;
   }
+}
+
+// The carrier: plain, calm, and long enough that the model says the short sentence as the start of a line, not as all of it.
+// ST2_CARRIER (tests) replaces it.
+static const char* kCarrier = "And that is all I have to say about it.";
+bool Engine::SynthesizeInContext(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
+                                 const std::string& voice, bool trimLead, bool live, double headStart) {
+  static const int64_t space = Symbols().at(U' ');
+  static const std::vector<int64_t> punct = [] {
+    std::vector<int64_t> v;
+    for (char32_t ch : std::u32string(U".!?,;:…")) v.push_back(Symbols().at(ch));
+    return v;
+  }();
+  std::vector<int64_t> head = Tokenize(Phonemize(sentence, voice, interj_));
+  if (head.size() < 2) return true;
+  std::vector<int64_t> tail = Tokenize(Phonemize(getenv("ST2_CARRIER") ? getenv("ST2_CARRIER") : kCarrier, voice, interj_));
+  // The cut needs the model's durations and a head that ends in punctuation (FindEndCut); otherwise the head alone, the old way.
+  if (!hasDur_ || head.size() < 3 || tail.size() < 2 || std::find(punct.begin(), punct.end(), head.back()) == punct.end())
+    return streaming_ ? RunStreaming(head, style, speed, onChunk, trimLead, live, headStart) : RunWhole(head, style, speed, onChunk, trimLead);
+  std::vector<int64_t> ids = head;
+  ids.push_back(space);
+  ids.insert(ids.end(), tail.begin() + 1, tail.end());  // tail[0] is the leading pad
+  if (ids.size() > 510) ids.resize(510);
+  // All of it is generated, then cut: generating only up to the cut (the carrier's frames as 32 frames of right context, or as all of
+  // it with the head in chunks) was worse (owner's voices, 6 x 6 sentences x 6 takes, Whisper exact: 69% / 85% vs 92%; today 51%), and
+  // a shorter carrier too ('So be it.' 74%, 'And that is all there is.' 88%). Costs the carrier's render before the first audio
+  // (~0.5 s on an 8-thread desktop) on a line that opens with a short sentence; later ones are made while the one before plays.
+  std::vector<float> pcm; std::vector<int64_t> dur;
+  auto collect = [&pcm](const float* p, size_t n, double) { pcm.insert(pcm.end(), p, p + n); return true; };
+  if (!(streaming_ ? RunStreaming(ids, style, speed, collect, false, false, 0, &dur) : RunWhole(ids, style, speed, collect, false, &dur))) return false;
+  EndCut ec;
+  if (dur.size() != ids.size() || !FindEndCut(head, dur.data(), head.size(), &ec))  // (not expected: checked above)
+    return streaming_ ? RunStreaming(head, style, speed, onChunk, trimLead, live, headStart) : RunWhole(head, style, speed, onChunk, trimLead);
+  size_t n = std::min(pcm.size(), (size_t)ec.keep * 600);  // 600 samples per duration frame (pcm has lost its own end cut, so not pcm/sum)
+  if (getenv("ST2_DEBUG_CONTEXT")) fprintf(stderr, "context: kept %.2fs of %.2fs (head %zu tokens)\n", n / (double)kSampleRate, pcm.size() / (double)kSampleRate, head.size());
+  size_t s0 = trimLead ? SpeechStart(pcm.data(), n) : 0;
+  if (s0 == std::string::npos) s0 = 0;
+  std::vector<float> y(pcm.begin() + s0, pcm.begin() + n);
+  FadeIn(y.data(), y.size()); FadeOut(y.data(), y.size());
+  return y.empty() || onChunk(y.data(), y.size(), 0.0);
 }
 
 std::string Engine::EndProfiling() {
@@ -1048,7 +1131,7 @@ std::shared_ptr<Engine> GetSharedEngine(const std::string& modelPath, int thread
       if (ok) {
         std::vector<float> warm, style(kStyleDim, 0.f); std::string werr;
         auto t0 = Clock::now();
-        e->Synthesize("Hi.", style, 1.0f, &warm, &werr);  // first run is ~1 s slower: pay it at load, not on a quest line
+        e->Synthesize("Hello there.", style, 1.0f, &warm, &werr);  // first run is ~1 s slower: pay it at load, not on a quest line (8+ letters since 2026-12-05: "Hi." would take the short-sentence carrier route)
         if (note) { char b[48]; snprintf(b, sizeof b, ", warm-up %.2fs", Since(t0, Clock::now())); *note += b; }
       }
     } catch (const std::exception& ex) {

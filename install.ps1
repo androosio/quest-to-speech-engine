@@ -29,8 +29,10 @@ Players voicepack is in today's default; else C:\Program Files\Quest To Speech);
 #   Default (-1, not written to the tokens): auto, a tenth of the PC's RAM / ~200 MB per model, at least 2 (16 GB -> 8).
 # -DirectPlayback (default 1 since 2026-12-01, owner; -DirectPlayback 0 turns it off): in WoW the engine plays its own 24 kHz audio on the default Windows output and gives WoW silence
 #   of the same length (WoW asks SAPI for 16 kHz, which caps voices at 8 kHz). WoW's master volume/mute and sound device don't apply.
+# -ShoutStrong (default 80, 2026-12-05): the shout style share for a clear shout ('Run!', 'RUN!', '!!'); other '!' sentences get -ShoutBlend.
+# -LivelyBlend (default 50, 2026-12-05): how much of each voice's lively style is mixed into its calm one (lively.txt per voice overrides).
 # -IdleMinutes: unload a model unused for this long (0 = never). Each loaded c5 model is ~195 MB in WoW; a reload ~0.55 s.
-param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
+param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$ShoutStrong = 80, [int]$LivelyBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
       [switch]$Register, [switch]$Unregister, [string]$App, [string]$LogFile)
 $ErrorActionPreference = 'Stop'
 # The install folder: the setup's, as its uninstall entry has it (the player may have chosen another folder there; its
@@ -199,6 +201,8 @@ function Register-Voice([string]$Token, [string]$name, $d) {
     Set-ItemProperty $key 'DataDir' $App
     New-ItemProperty $key 'Threads' -Value $Threads -PropertyType DWord -Force | Out-Null
     New-ItemProperty $key 'ShoutBlend' -Value $ShoutBlend -PropertyType DWord -Force | Out-Null
+    New-ItemProperty $key 'ShoutStrong' -Value $ShoutStrong -PropertyType DWord -Force | Out-Null  # 2026-12-05: clear shouts (graded)
+    New-ItemProperty $key 'LivelyBlend' -Value $LivelyBlend -PropertyType DWord -Force | Out-Null  # 2026-12-05: lively style in the calm one
     if ($MaxModels -ge 0) { New-ItemProperty $key 'MaxModels' -Value $MaxModels -PropertyType DWord -Force | Out-Null }
     New-ItemProperty $key 'IdleMinutes' -Value $IdleMinutes -PropertyType DWord -Force | Out-Null
     New-ItemProperty $key 'DirectPlayback' -Value $DirectPlayback -PropertyType DWord -Force | Out-Null

@@ -1179,6 +1179,8 @@ begin
   RegWriteStringValue(HKLM64, Key, 'DataDir', AppPath);
   RegWriteDWordValue(HKLM64, Key, 'Threads', 0);
   RegWriteDWordValue(HKLM64, Key, 'ShoutBlend', 20);  // 2026-11-30: 50 made quest text jump between two voices on every '!' sentence; owner: 20 'MUCH better'
+  RegWriteDWordValue(HKLM64, Key, 'ShoutStrong', 80);  // 2026-12-05: clear shouts get 80 (graded; owner's blind test 14 of 24)
+  RegWriteDWordValue(HKLM64, Key, 'LivelyBlend', 50);  // 2026-12-05: half the lively style in the calm one (owner's blind test 11 of 23)
   if MaxModels >= 0 then RegWriteDWordValue(HKLM64, Key, 'MaxModels', MaxModels);
   RegWriteDWordValue(HKLM64, Key, 'IdleMinutes', IdleMinutes);
   RegWriteStringValue(HKLM64, Key + '\Attributes', 'Name', Name);
