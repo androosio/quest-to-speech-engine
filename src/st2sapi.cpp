@@ -19,6 +19,13 @@
 //   Streaming  1 = stream sentences in chunks when <model>.front/.gen.onnx exist (DWORD, default 0: WoW renders a whole
 //              utterance before playing it, so chunking only adds overlap work there; whole-sentence is fastest)
 //   ShoutBlend 0-100: how much of the shout style a sentence ending in "!" gets (DWORD, default 0)
+//   ShoutStrong 0-100 (2026-12-05, players: 'shouted lines are too tame'; owner's blind shout test: graded 20/80 won 14 of 24): the
+//              share for a clear shout instead (st2::ShoutShare: 4 words or fewer and not a greeting/thanks/praise/reply, an ALL-CAPS
+//              word, or "!!"); other "!" sentences keep ShoutBlend (DWORD, default 80; at or below ShoutBlend = no grading)
+//   LivelyBlend 0-100 (2026-12-05, owner's blind lively-blend test: half won Best 11 of 23, fully lively 'most lively' 15 of 23): how
+//              much of the speaker's lively style (<speaker>_lively.bin: animated lines read in its own voice) is mixed into its calm
+//              style, before the shout blend (DWORD, default 50; no lively file = calm as is). lively.txt in the style folder
+//              (optional): "<speaker> <0-100>" per line overrides it for that voice
 //   MaxModels  models kept loaded at once, least recently used unloaded first (DWORD; 0 = unlimited; absent or 0xFFFFFFFF =
 //              auto: a tenth of the PC's RAM / the model's estimated loaded size (max(200 MB, 1.25 x file size): c5 models
 //              are ~195 MB in WoW), at least 2 — as Spoken Players sizes its cache; 16 GB -> 8, 96 GB -> 48). A hard cap:
@@ -373,10 +380,12 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::string data = TokenString(tok, L"DataDir", dir), model = TokenString(tok, L"ModelPath", dir + "\\model.onnx");
     styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
     voice_ = TokenString(tok, L"EspeakVoice", "en-us");
-    LoadGains(); LoadFx();
+    LoadGains(); LoadFx(); LoadLively();
     streaming_ = TokenDword(tok, L"Streaming", 1) != 0;  // 2026-12-01: default on: a model streams when its .front/.gen pair is installed
     direct_ = TokenDword(tok, L"DirectPlayback", 1) != 0;  // default ON (owner 2026-12-01); 0 = through SAPI/WoW
     shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
+    shoutStrong_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutStrong", 80)) / 100.f;
+    livelyBlend_ = std::min<DWORD>(100, TokenDword(tok, L"LivelyBlend", 50)) / 100.f;
     threads_ = (int)TokenDword(tok, L"Threads", 0);
     if (threads_ <= 0) threads_ = AutoThreads();
     DWORD maxTok = TokenDword(tok, L"MaxModels", 0xFFFFFFFF);
@@ -474,8 +483,11 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       for (auto& s : st2::SplitSentences(text)) { Piece p; p.text = s; p.speed = speed; p.volume = volume; pieces.push_back(p); }
     }
     for (auto& p : pieces) p.speaker = speaker;
-    std::vector<float> calm, shout, shortSt; std::string err;
-    if (!LoadSpeakerStyles(speaker, &calm, &shout, &shortSt, &err)) { Log("Speak: " + err); return E_FAIL; }
+    std::vector<float> calm, shout, shortSt, lively; std::string err;
+    if (!LoadSpeakerStyles(speaker, &calm, &shout, &shortSt, &lively, &err)) { Log("Speak: " + err); return E_FAIL; }
+    // 2026-12-05 lively blend: the speaker's lively style mixed into its calm one (LivelyBlend, lively.txt per voice).
+    if (const float lw = LivelyFor(speaker); lw > 0 && lively.size() == calm.size())
+      for (size_t i = 0; i < calm.size(); i++) calm[i] = (1 - lw) * calm[i] + lw * lively[i];
     // The speaker's loudness gain (gains.txt) rides on each piece's volume: cached audio is stored without it.
     const float gain = GainFor(speaker);
     for (auto& p : pieces) p.volume *= gain;
@@ -486,8 +498,10 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     auto styleFor = [&](const Piece& p) {
       if (useShort(p)) return shortSt;
       std::vector<float> st = calm;
-      if (shoutBlend_ > 0 && !shout.empty() && !p.text.empty() && p.text.back() == '!')
-        for (int i = 0; i < st2::kStyleDim; i++) st[i] = (1 - shoutBlend_) * calm[i] + shoutBlend_ * shout[i];
+      // 2026-12-05 graded: ShoutBlend for an exclaimed sentence, ShoutStrong for a clear shout (st2::ShoutShare).
+      const float w = shout.empty() ? 0.f : st2::ShoutShare(p.text, shoutBlend_, shoutStrong_);
+      if (w > 0)
+        for (int i = 0; i < st2::kStyleDim; i++) st[i] = (1 - w) * calm[i] + w * shout[i];
       return st;
     };
     // The style folder is part of the key (2026-12-01): a model's male and female voices share it and both have a speaker N,
@@ -753,9 +767,24 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     fclose(f);
     Log(Fmt("fx: %zu speakers in %s\\fx.txt", fx_.size(), styleDir_.c_str()));
   }
+  // lively.txt in the style folder (2026-12-05): "<speaker> <0-100>" per line ('#' starts a comment), the voice's own LivelyBlend.
+  void LoadLively() {
+    lively_.clear();
+    FILE* f = nullptr;
+    if (fopen_s(&f, (styleDir_ + "\\lively.txt").c_str(), "r") != 0 || !f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      int sp, pct;
+      if (line[0] != '#' && sscanf_s(line, "%d %d", &sp, &pct) == 2 && sp >= 0) lively_[sp] = std::max(0, std::min(100, pct)) / 100.f;
+    }
+    fclose(f);
+    Log(Fmt("lively: %zu voice overrides in %s\\lively.txt", lively_.size(), styleDir_.c_str()));
+  }
+  float LivelyFor(int speaker) const { auto it = lively_.find(speaker); return it == lively_.end() ? livelyBlend_ : it->second; }
   st2fx::Fx FxFor(int speaker) const { auto it = fx_.find(speaker); return it == fx_.end() ? st2fx::Fx{} : it->second; }
   float GainFor(int speaker) const { auto it = gains_.find(speaker); return it == gains_.end() ? 1.f : it->second; }
-  bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::vector<float>* shortSt, std::string* err) {
+  bool LoadSpeakerStyles(int speaker, std::vector<float>* calm, std::vector<float>* shout, std::vector<float>* shortSt, std::vector<float>* lively,
+                         std::string* err) {
     std::string base = styleDir_ + "\\" + std::to_string(speaker);
     if (!st2::LoadStyle(base + "_calm.bin", calm, err)) {
       if (speaker == 0 || !st2::LoadStyle(styleDir_ + "\\0_calm.bin", calm, err)) return false;  // unknown speaker: 0
@@ -764,6 +793,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::string e2;
     if (!st2::LoadStyle(base + "_shout.bin", shout, &e2)) shout->clear();
     if (!st2::LoadStyle(base + "_short.bin", shortSt, &e2)) shortSt->clear();  // 2026-11-30, optional
+    if (!st2::LoadStyle(base + "_lively.bin", lively, &e2)) lively->clear();  // 2026-12-05, optional
     return true;
   }
   std::atomic<ULONG> refs_{1};
@@ -771,6 +801,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   std::string modelPath_, styleDir_, voice_ = "en-us", model_, loadNote_;
   std::map<int, float> gains_;  // speaker -> linear gain (gains.txt)
   std::map<int, st2fx::Fx> fx_;  // speaker -> post-effect (fx.txt)
+  std::map<int, float> lively_;  // speaker -> its own LivelyBlend (lively.txt)
   int threads_ = 0;
   bool streaming_ = false;
   bool direct_ = false;  // token DirectPlayback
@@ -783,7 +814,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     const char* b = strrchr(exe, '\\'); b = b ? b + 1 : exe;
     return _strnicmp(b, "wow", 3) == 0;
   }
-  float shoutBlend_ = 0.f;
+  float shoutBlend_ = 0.f, shoutStrong_ = 0.8f, livelyBlend_ = 0.5f;
 };
 
 class Factory : public IClassFactory {
