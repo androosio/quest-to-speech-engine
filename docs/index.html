@@ -144,6 +144,15 @@
     <div class="wrap"><div class="col">
       <h2 id="faq-h">Questions</h2>
       <div class="faq">
+        <div class="faq__item"><h3>I installed the addon and the voice engine but still hear nothing. Why?</h3><p>Check these in order:</p>
+          <ul>
+            <li><b>Start WoW again.</b> Close it completely after installing the voice engine: <code>/reload</code> isn't enough.</li>
+            <li><b>Check the Windows sound device.</b> The voices play through the Windows default sound device, not the one chosen in WoW's sound settings. If you chose your speakers or headphones only in WoW, make them the Windows default device as well.</li>
+            <li><b>Check the game's language.</b> The addon reads only on an English client, unless you type <code>/qts english</code>.</li>
+            <li><b>Try a line.</b> Type <code>/qts test</code>. If a box says the addon needs its voice engine, WoW doesn't see the voices: run the voice engine setup again with WoW closed and let it finish downloading them. Some antivirus programs block that download.</li>
+            <li><b>Send us the report.</b> Type <code>/qts diag</code> (addon versions after 1.2.0). It shows what the addon sees and what that points to. Copy it into an <a class="link" href="https://github.com/androosio/quest-to-speech-wow-addon/issues">issue on GitHub</a> or a comment on the <a class="link" href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">addon's CurseForge page</a>.</li>
+          </ul>
+        </div>
         <div class="faq__item"><h3>I installed the addon but hear nothing. Why?</h3><p>The voice engine is missing. Close WoW, run the <a class="link" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">voice engine setup</a>, then start WoW again. On Linux, run <code>bash install.sh</code> from the <a class="link" href="#linux">Linux download</a> instead.</p></div>
         <div class="faq__item"><h3>Is the voice engine safe? Windows warned me about it.</h3><p>The warning is about the signature, not about anything found in the setup. Being open source, the engine can be audited, or <a class="link" href="https://github.com/androosio/quest-to-speech-engine">built from its code</a> yourself.</p></div>
         <div class="faq__item"><h3>Why don't I just use Spoken?</h3><p>Spoken is a good addon that plays voice lines recorded in advance. QTS makes each line on your PC when you open the quest, and that brings a few things:</p>
@@ -157,7 +166,7 @@
         <div class="faq__item"><h3>Does it speak other languages?</h3><p>No. The voice models were trained on English speech only, so QTS is for the English game client.</p></div>
         <div class="faq__item"><h3>What do the addon and the voices cost?</h3><p>Nothing. The addon and the engine are free software under the GPL-3.0; the voices are free for non-commercial use.</p></div>
         <div class="faq__item"><h3>How much memory do the voices take?</h3><p>Each voice in use takes about 200&nbsp;MB of memory and is unloaded after 15 idle minutes.</p></div>
-        <div class="faq__item"><h3>Why doesn't WoW's volume change the voices?</h3><p>The voice engine plays the voices itself, through the Windows default sound device (on Linux, your system's default output), because WoW would play them at a lower quality. So WoW's master volume, its mute and its sound device setting don't affect them. Set how loud they are with the addon's Volume setting (or <code>/qts volume</code>) or with Windows. If you picked a headset only in WoW's settings, make it the Windows default device as well.</p></div>
+        <div class="faq__item"><h3>Why doesn't WoW's volume change the voices?</h3><p>The voice engine plays the voices itself, through the Windows default sound device (on Linux, your system's default output), because WoW would play them at a lower quality. So WoW's master volume, its mute and its sound device setting don't affect them. Set how loud they are with the addon's Volume setting (or <code>/qts volume</code>) or with Windows. If you chose your speakers or headphones only in WoW's settings, make them the Windows default device as well.</p></div>
         <div class="faq__item"><h3>Can I stream or record the voices with OBS?</h3><p>Yes. The voices play from inside WoW, so OBS picks them up with the game's audio, whether you capture the game, WoW's application audio or your desktop audio.</p></div>
         <div class="faq__item"><h3>Does the voice engine work on Linux or Mac?</h3><p>On Linux, yes. WoW runs there through Wine or Proton, and the <a class="link" href="#linux">Linux download</a> installs the same voice engine and voices into WoW's prefix. It needs Proton 10 or Wine 10, or newer, and was tested with WoW on CachyOS through Steam and Proton. On a Mac, no: the voice engine is a Windows speech engine.</p></div>
       </div>
