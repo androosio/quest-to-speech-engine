@@ -24,7 +24,7 @@ by Dielerorn and f-rolf, GPL-3.0). SapiFix is the same one: if you have both voi
    It finds the Wine prefix WoW is installed in (Steam, also as a Flatpak or Snap, Lutris, Heroic,
    Faugus, umu-launcher, plain Wine) and runs the voices' Windows setup in it, with the Proton or
    Wine that prefix already uses. Nothing else needs installing.
-4. The setup installs the voice engine and downloads every voice from Hugging Face (about 1.2 GB).
+4. The setup installs the voice engine and downloads every voice from Hugging Face (about 2 GB).
 5. It checks that the voices speak, silently, and says Done. Start WoW (restart it if it was open)
    and type `/qts` for the addon's settings.
 

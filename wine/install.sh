@@ -5,7 +5,7 @@
 # the voices that changed are downloaded.
 # Ported from the Spoken Players voicepack's wine/install.sh (github.com/f-rolf/spoken-players-voicepack, GPL-3.0).
 #
-#   bash install.sh                           installs the voice engine and every voice (about 1.2 GB)
+#   bash install.sh                           installs the voice engine and every voice (about 2 GB)
 #   bash install.sh --wizard                  the voices' setup window instead
 #   bash install.sh --prefix DIR              that prefix (the folder with drive_c in it)
 #   bash install.sh --test                    checks again that the voices speak (silently)
@@ -118,6 +118,9 @@ if [[ -z $dry_run ]]; then
   mkdir -p "$inside"
   cp "$exe" "$inside/"
   setup_beside="$(dirname "$exe")/QuestToSpeechVoices-Setup.exe"
+  # The helper runs a setup beside it in preference to downloading this release's: one left here by an earlier run
+  # would be installed again, never the new one.
+  rm -f "$inside/QuestToSpeechVoices-Setup.exe"
   [[ -f $setup_beside ]] && cp "$setup_beside" "$inside/"
   # A voices folder beside the setup (the models, for an install without downloading): linked, not copied.
   rm -rf "$inside/voices"
@@ -158,7 +161,30 @@ elif [[ -n $compat ]]; then
     cmd=(protontricks-launch --appid "$(basename "$compat")" "$inside/QuestToSpeechVoices-Wine.exe")
     how+=" through protontricks"
   else
-    cmd=(env STEAM_COMPAT_DATA_PATH="$compat" STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam" "$proton/proton" run "$win_exe")
+    # As Steam runs it: inside the Steam Linux Runtime its toolmanifest.vdf asks for (require_tool_appid). A bare
+    # 'proton run' outside it (SteamOS has neither umu-run nor protontricks) fails the setup's HTTPS downloads
+    # ("Error sending data: (-2146893051)", seen on a Steam Deck 2026-12-05).
+    runtime=
+    tool=$(sed -n 's/.*"require_tool_appid"[[:space:]]*"\([0-9]*\)".*/\1/p' "$proton/toolmanifest.vdf" 2>/dev/null | head -1)
+    if [[ -n $tool ]]; then
+      libraries=("$steam/steamapps")
+      while IFS= read -r library; do libraries+=("$library/steamapps"); done < <(
+        sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$steam/steamapps/libraryfolders.vdf" 2>/dev/null)
+      for library in "${libraries[@]}"; do
+        manifest=$library/appmanifest_$tool.acf
+        [[ -f $manifest ]] || continue
+        installdir=$(sed -n 's/^[[:space:]]*"installdir"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$manifest" | head -1)
+        if [[ -n $installdir && -x $library/common/$installdir/run ]]; then runtime=$library/common/$installdir; break; fi
+      done
+    fi
+    if [[ -n $runtime ]]; then
+      cmd=(env STEAM_COMPAT_DATA_PATH="$compat" STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam"
+           "$runtime/run" -- "$proton/proton" run "$win_exe")
+      how+=" in $(basename "$runtime")"
+    else
+      [[ -n $tool ]] && echo "Note: this Proton wants the Steam Linux Runtime (app $tool), which is not installed; downloads may fail without it." >&2
+      cmd=(env STEAM_COMPAT_DATA_PATH="$compat" STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam" "$proton/proton" run "$win_exe")
+    fi
   fi
 else
   wine=
@@ -194,7 +220,7 @@ echo
 
 case $mode in
   install)
-    echo "Installing the voice engine and the voices. The first time downloads them (about 1.2 GB); after that, only those that changed."
+    echo "Installing the voice engine and the voices. The first time downloads them (about 2 GB); after that, only those that changed."
     args=(/quiet) ;;
   wizard)
     echo "The voices' setup opens next, in a window: follow it."
