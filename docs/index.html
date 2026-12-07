@@ -54,10 +54,10 @@
   .hero__media.video { aspect-ratio: 16 / 9; background: #000; margin-top: var(--s-6); }
   .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 
-  /* the questions: each question a heading that wraps into balanced lines, its answer a step quieter under it */
+  /* the questions: each question a heading across the line (balanced lines only where it has to wrap), its answer a step quieter under it */
   .faq > .faq__item { gap: var(--s-3); }
   .faq .faq__item > h3 { font: 600 clamp(19px, .5vw + 16px, 22px)/1.3 var(--font-display); letter-spacing: -0.01em;
-                         color: var(--ink); max-width: 38ch; text-wrap: balance; }
+                         color: var(--ink); max-width: none; text-wrap: balance; }
   .faq .faq__item :is(p, li) { color: color-mix(in oklab, var(--ink) 84%, var(--bg)); }
   .faq .faq__item :is(p, li) b { color: var(--ink); }
   /* something to type (a chat command in WoW, a terminal line): a chip in the accent colour, the size of the text around it */
