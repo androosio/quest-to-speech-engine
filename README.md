@@ -99,7 +99,8 @@ signing key (2026-12-03): a key every install trusted could, if it leaked, sign 
 For anyone who would rather not run an unsigned .exe, or trust a certificate made by someone else. Every step is a
 PowerShell script you can read first, and nothing from this project goes into the PC's certificate stores.
 
-1. Download `QuestToSpeechEngine.zip` from the release and unzip it. It holds the engine (signed at build time;
+1. Download `QuestToSpeechEngine.zip` from the
+   [latest release](https://github.com/androosio/quest-to-speech-engine/releases/latest) and unzip it. It holds the engine (signed at build time;
    `-LocalCert` signs it again below), `install.ps1` and `voices-list\` (the voices list the setup is built from).
 2. In a PowerShell window (no admin needed), in that folder:
 
