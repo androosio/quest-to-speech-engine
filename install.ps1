@@ -206,6 +206,8 @@ if ($Register) {
     New-Item -ItemType Directory -Force $App | Out-Null
     Remove-ReleaseCertificate  # the previous install's, if any (a dev build replacing a release, or a new certificate)
     Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav', 'voices-list'
+    # Copy-Item keeps the read-only attribute (files from a read-only place): the setup would then ask about each one.
+    Get-ChildItem $App -Recurse -File | Where-Object { $_.IsReadOnly } | ForEach-Object { $_.IsReadOnly = $false }
     if (-not $useRelease) { Remove-Item (Join-Path $App 'engine.cer') -ErrorAction SilentlyContinue }
     # No version beside these voices: none from an earlier install either (it would be another set's).
     if (-not (Test-Path (Join-Path $Src 'voices-version.txt'))) { Remove-Item (Join-Path $App 'voices-version.txt') -ErrorAction SilentlyContinue }
