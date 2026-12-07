@@ -20,6 +20,10 @@ on:
 
 permissions:
   contents: write
+  # Build provenance (actions/attest): mint the OIDC token for Sigstore, store the attestation and its artifact record.
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 defaults:
   run:
@@ -120,6 +124,17 @@ jobs:
           & wine\Build-Wine.ps1 -Out linux -Setup setup\QuestToSpeechVoices-Setup.exe -Tag $tag
           Get-Item linux\QuestToSpeechVoices-Linux.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
 
+      # Signed build provenance for what is published (and the engine's DLLs in it): anyone can check that a file came
+      # from this repository's workflow at this commit, with gh attestation verify <file> -R <this repository>.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: |
+            QuestToSpeechEngine.zip
+            setup/QuestToSpeechVoices-Setup.exe
+            linux/QuestToSpeechVoices-Linux.zip
+            pkg/QuestToSpeechEngine/*.dll
+
       - name: Publish the test build
         if: github.ref_type != 'tag'
         shell: bash
@@ -156,6 +171,10 @@ jobs:
             - **Windows, without the setup:** unzip `QuestToSpeechEngine.zip`, run `.\install.ps1 -Download` in its folder, then
               `.\install.ps1 -LocalCert` from an administrator PowerShell. Every step is a script you can read first; see
               [Installing without the setup](https://github.com/androosio/quest-to-speech-engine#installing-without-the-setup).
+
+            Every file here comes with a signed build provenance attestation: with the GitHub CLI,
+            `gh attestation verify <file> -R androosio/quest-to-speech-engine` checks that it was built by this repository's
+            release workflow, and shows the commit.
 
             > **Windows may say "Windows protected your PC" when you run the setup.** The setup is not yet signed with a
             > certificate Windows recognises, so SmartScreen warns about it; the warning is about the signature, not about
