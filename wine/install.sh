@@ -458,6 +458,8 @@ if [[ -n $dry_run ]]; then
   exit 0
 fi
 
+# Emptied first: what a run that was killed left there (a voices link above all) must not be taken for this run's.
+rm -rf "$inside"
 mkdir -p "$logs" "$inside"
 : >"$log"
 # What it puts into the prefix to run there goes again at the end, whatever happens (its logs are in $logs).
@@ -504,14 +506,15 @@ if [[ $mode == uninstall ]]; then
     fi
   } >"$inside/uninstall.reg"
   # unins000.exe goes on in a copy of itself in %TEMP%: done when it has taken its uninstall key out. Waited for up to
-  # 5 minutes, a second at a time (Wine's cmd has no timeout command; its cscript has WScript.Sleep).
+  # 5 minutes, a second at a time (Wine's cmd has no timeout command; its cscript has WScript.Sleep). The key gone is
+  # exit code 10, not 0: Wine's cscript exits 0 when it cannot run the script at all.
   write_windows_file wait.vbs <<EOF
 Set shell = CreateObject("WScript.Shell")
 On Error Resume Next
 For i = 1 To 300
   Err.Clear
   shell.RegRead "HKLM\\$uninstall_key\\UninstallString"
-  If Err.Number <> 0 Then WScript.Quit 0
+  If Err.Number <> 0 Then WScript.Quit 10
   WScript.Sleep 1000
 Next
 WScript.Quit 13
@@ -525,7 +528,9 @@ EOF
     if [[ -n $uninstaller ]]; then
       echo "\"$uninstaller\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
       echo "cscript //nologo \"$win_inside\\wait.vbs\""
-      echo 'if errorlevel 13 exit /b 13'
+      # Any other way it ends than "the key is gone" (10) stops here: the uninstaller may still be running.
+      echo 'if %errorlevel% equ 13 exit /b 13'
+      echo 'if %errorlevel% neq 10 exit /b 14'
     fi
     if [[ -z $shared ]]; then echo "if exist \"$win_sapifix\" regsvr32 /u /s \"$win_sapifix\""; fi
     echo "reg import \"$win_inside\\uninstall.reg\""
@@ -535,6 +540,10 @@ EOF
   set -e
   if (( status == 13 )); then
     echo "The voices' uninstaller did not finish within 5 minutes. What Wine printed: $log" >&2
+    exit 1
+  elif (( status == 14 )); then
+    echo "Could not wait for the voices' uninstaller (Wine's cscript failed): nothing else was taken out. Run this" >&2
+    echo "again in a minute. What Wine printed: $log" >&2
     exit 1
   elif (( status )); then
     echo "It did not finish (exit code $status). What Wine printed: $log" >&2
