@@ -14,11 +14,11 @@
 #   bash install.sh --wizard                  the voices' setup window instead
 #   bash install.sh --prefix DIR              that prefix (the folder with drive_c in it)
 #   bash install.sh --uninstall [--yes]       takes it all out again: voices, engine, SapiFix
-#   bash install.sh --dry-run ...             says what it would do, and changes nothing
+#   bash install.sh --dry-run ...             says what it would do, and runs and changes nothing
 set -euo pipefail
 
-# This release's voices' setup and SapiFix, by SHA-256: wine/Build-Wine.ps1 fills these in for the zip. Left empty
-# (the repository's copy), the latest release's setup is downloaded, unchecked.
+# This release's voices' setup and SapiFix, by SHA-256: wine/Build-Wine.ps1 fills these in for the zip. With no setup
+# pinned (the repository's copy, or a dev build), the latest release's setup is downloaded, unchecked.
 setup_url=
 setup_sha256=
 sapifix_sha256=
@@ -47,7 +47,7 @@ done
 # A question for the player, on the terminal even when stdin is not one.
 ask() {
   local answer
-  [[ -r /dev/tty ]] || return 1
+  { : </dev/tty; } 2>/dev/null || return 1  # there, and openable: no terminal behind it otherwise
   read -rp "$1" answer </dev/tty || return 1
   printf '%s' "$answer"
 }
@@ -118,62 +118,28 @@ fi
 prefix=$(realpath "$prefix")
 [[ -d $prefix/drive_c ]] || { echo "$prefix is not a Wine prefix (it has no drive_c)." >&2; exit 1; }
 
-# ---- Wine's registry, read from its file -------------------------------------------------------------------------
-
-# system.reg is HKEY_LOCAL_MACHINE. Wine writes it out every 30 seconds and when the last program in the prefix ends.
-# Keys and names match whatever their case; in the file, a \ or " in them is escaped with a \.
-reg_esc() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
-
-# reg_values KEY NAME [sub]: the string value NAME of KEY (with sub: of KEY and of each key under it), one a line.
-reg_values() {
-  [[ -f $prefix/system.reg ]] || return 0
-  REG_KEY=$(reg_esc "$1") REG_NAME=$(reg_esc "$2") REG_SUB=${3:-} awk '
-    function unescape(s,   out, i, c) {
-      out = ""
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (c == "\\" && i < length(s)) c = substr(s, ++i, 1)
-        out = out c
-      }
-      return out
-    }
-    BEGIN { key = tolower(ENVIRON["REG_KEY"]); name = "\"" tolower(ENVIRON["REG_NAME"]) "\"=" }
-    /^\[/ {
-      k = tolower(substr($0, 2)); k = substr(k, 1, index(k, "]") - 1)
-      in_key = k == key || (ENVIRON["REG_SUB"] != "" && substr(k, 1, length(key) + 2) == key "\\\\")
-      next
-    }
-    in_key && tolower(substr($0, 1, length(name))) == name {
-      v = substr($0, length(name) + 1); sub(/\r$/, "", v)
-      if (v ~ /^".*"$/) print unescape(substr(v, 2, length(v) - 2))
-    }' "$prefix/system.reg"
-}
-
-reg_has_key() {
-  [[ -f $prefix/system.reg ]] || return 1
-  REG_KEY=$(reg_esc "$1") awk '
-    BEGIN { key = tolower(ENVIRON["REG_KEY"]) }
-    /^\[/ { k = tolower(substr($0, 2)); if (substr(k, 1, index(k, "]") - 1) == key) { found = 1; exit } }
-    END { exit !found }' "$prefix/system.reg"
-}
-
-# The voices' setup's uninstall key (Inno Setup's, by its AppId), and the Spoken Players voicepack's: when that is
-# installed too, it shares SapiFix and WoW's setting, so uninstalling these voices leaves them.
-uninstall_key='Software\Microsoft\Windows\CurrentVersion\Uninstall\{D437CA1B-0875-4AA4-B32C-EB24E62D3A51}_is1'
-spoken_players_key='Software\Microsoft\Windows\CurrentVersion\Uninstall\{761B8789-B864-4C4E-98B1-5A0519A0DAA9}_is1'
-
-# A path in the prefix (C:\...) as Linux sees it.
+# A path in the prefix (C:\...) as Linux sees it. Windows' names match whatever their case, Linux's do not: each part
+# is the folder or file of that name on disk, whatever its case (as written when there is none).
 linux_path() {
-  local path=$1 drive link
+  local path=$1 drive base part match parts
   [[ $path =~ ^([A-Za-z]):(.*)$ ]] || return 1
   drive=${BASH_REMATCH[1],,}
-  path=${BASH_REMATCH[2]//\\//}
-  link=$prefix/dosdevices/$drive:
-  if [[ -e $link ]]; then link=$(realpath "$link")
-  elif [[ $drive == c ]]; then link=$prefix/drive_c
+  path=${BASH_REMATCH[2]}
+  base=$prefix/dosdevices/$drive:
+  if [[ -e $base ]]; then base=$(realpath "$base")
+  elif [[ $drive == c ]]; then base=$prefix/drive_c
   else return 1
   fi
-  printf '%s%s\n' "$link" "${path%/}"
+  IFS='\' read -ra parts <<<"$path"
+  for part in "${parts[@]}"; do
+    [[ -n $part ]] || continue
+    if [[ ! -e $base/$part ]]; then
+      match=$(find "$base" -mindepth 1 -maxdepth 1 -iname "$(sed 's/[][*?\\]/\\&/g' <<<"$part")" -print -quit 2>/dev/null || true)
+      if [[ -n $match ]]; then part=${match##*/}; fi
+    fi
+    base=$base/$part
+  done
+  printf '%s\n' "$base"
 }
 
 # ---- how to run a program in the prefix --------------------------------------------------------------------------
@@ -250,11 +216,21 @@ else
       [[ -n $version && -x $runners/$version/bin/wine ]] && wine=$runners/$version/bin/wine
     done
   done
-  # A Bottles bottle: the runner its bottle.yml names, in Bottles' runners folder.
-  if [[ -z $wine && $prefix == */bottles/bottles/* && -f $prefix/bottle.yml ]]; then
-    bottle_runner=$(sed -n 's/^Runner: *//p' "$prefix/bottle.yml" | head -1)
-    bottles=${prefix%/bottles/*}/bottles
-    [[ -n $bottle_runner && -x $bottles/runners/$bottle_runner/bin/wine ]] && wine=$bottles/runners/$bottle_runner/bin/wine
+  # A Bottles bottle (<Bottles' data>/bottles/<bottle>): the runner its bottle.yml names, in <Bottles' data>/runners;
+  # a sys-... runner is the system's Wine. Never another Wine: it would upgrade the bottle to itself.
+  if [[ -z $wine && $prefix == */bottles/bottles/* ]]; then
+    bottle_runner=
+    if [[ -f $prefix/bottle.yml ]]; then bottle_runner=$(sed -n 's/^Runner: *//p' "$prefix/bottle.yml" | head -1); fi
+    bottle_runners=${prefix%/bottles/*}/runners
+    if [[ $bottle_runner == sys-* ]]; then
+      wine=$(command -v wine || true)
+    elif [[ -n $bottle_runner && -x $bottle_runners/$bottle_runner/bin/wine ]]; then
+      wine=$bottle_runners/$bottle_runner/bin/wine
+    else
+      echo "This Bottles bottle's runner (${bottle_runner:-not named in its bottle.yml}) is not in $bottle_runners." >&2
+      echo "Install it in Bottles (or choose one the bottle has), then run this again." >&2
+      exit 1
+    fi
   fi
   [[ -n $wine ]] || wine=$(command -v wine || true)
   [[ -n $wine ]] || { echo "No Wine to run it with: install wine." >&2; exit 1; }
@@ -262,11 +238,17 @@ else
   runner=(env WINEPREFIX="$prefix" "$wine")
 fi
 
-# A Windows program (its path in the prefix) run in it, with the runner.
-in_prefix() {
+# The command that runs a Windows program (its path in the prefix) in the prefix, with the runner: into argv.
+prefix_argv() {
   local program=$1; shift
   [[ -z $linux_paths ]] || program=$(linux_path "$program")
-  "${runner[@]}" "$program" "$@"
+  argv=("${runner[@]}" "$program" "$@")
+}
+
+in_prefix() {
+  local argv
+  prefix_argv "$@"
+  "${argv[@]}"
 }
 
 # ---- what is set up ----------------------------------------------------------------------------------------------
@@ -282,6 +264,14 @@ logs=$HOME/.cache/quest-to-speech
 log=$logs/install.log
 pack_log=$inside/voicepack-setup.log
 
+# The voices' setup's uninstall key (Inno Setup's, by its AppId), and the Spoken Players voicepack's: when that is
+# installed too, it shares SapiFix and WoW's setting, so uninstalling these voices leaves them.
+uninstall_key='Software\Microsoft\Windows\CurrentVersion\Uninstall\{D437CA1B-0875-4AA4-B32C-EB24E62D3A51}_is1'
+spoken_players_key='Software\Microsoft\Windows\CurrentVersion\Uninstall\{761B8789-B864-4C4E-98B1-5A0519A0DAA9}_is1'
+
+setup_args=("/LOG=$win_inside\\voicepack-setup.log")
+[[ $mode == wizard ]] || setup_args+=(/VERYSILENT /SUPPRESSMSGBOXES /NORESTART)
+
 # What WoW needs, in each of its game folders whose game is Wow.exe, WowT.exe or WowB.exe (retail, its test realms
 # and betas, WoW Forever) or WowClassic*.exe (Classic; the addon supports it):
 #  - winePlatformTTS in WTF\Config.wtf: under Wine, WoW speaks with two voices of its own (Vivox's "en_US male" and
@@ -292,13 +282,84 @@ pack_log=$inside/voicepack-setup.log
 #    and Wine aborts the game. The engine speaks on the CPU: without DXCore it loads quicker.
 wow_games=(Wow.exe WowT.exe WowB.exe WowClassic.exe WowClassicT.exe WowClassicB.exe)
 
+# A World of Warcraft game running in this prefix: its name. By the prefix its Wine was started for (WINEPREFIX, else
+# ~/.wine), compared by its last two folders: a Flatpak's Steam sees its folders elsewhere than this script does.
+wow_running() {
+  local pid name wineprefix
+  while read -r pid name; do
+    wineprefix=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | sed -n 's/^WINEPREFIX=//p' | head -1 || true)
+    wineprefix=${wineprefix:-$HOME/.wine}
+    wineprefix=${wineprefix%/}
+    if [[ ${wineprefix##*/} == "${prefix##*/}" && $(basename "$(dirname "$wineprefix")") == "$(basename "$(dirname "$prefix")")" ]]; then
+      echo "$name"
+      return 0
+    fi
+  done < <(pgrep -il '^wow[a-z]*\.exe$' || true)
+  return 1
+}
+
+# Waits until World of Warcraft is closed: what it has loaded (the engine, SapiFix) cannot be replaced while it runs.
+wait_for_wow() {
+  local running
+  while running=$(wow_running); do
+    echo "World of Warcraft is running in this prefix ($running): close it first."
+    ask 'Press Enter when it is closed (Ctrl-C to stop). ' >/dev/null || { echo "No terminal to ask on: close it, then run this again." >&2; exit 2; }
+  done
+}
+
+# Runs a program in the prefix (in_prefix), what Wine prints into the log; with the voices' setup, which voice model
+# it is downloading shows from its own log as it goes (not every Proton passes a program's output on).
+run_showing_downloads() {
+  local run status
+  rm -f "$pack_log"
+  touch "$pack_log"
+  set +e
+  in_prefix "$@" >>"$log" 2>&1 &
+  run=$!
+  tail -q -c +1 -F --pid="$run" "$pack_log" 2>/dev/null | awk '
+    /Downloading https:\/\// { n = split($0, part, "/"); sub(/\r$/, "", part[n]); print "  downloading " part[n] " ..."; fflush() }'
+  wait "$run"
+  status=$?
+  set -e
+  cp -f "$pack_log" "$logs/voicepack-setup.log" 2>/dev/null || true
+  return "$status"
+}
+
+# A .bat (or other Windows text file) written into the prefix, from stdin, with Windows line ends.
+write_windows_file() { sed 's/$/\r/' >"$inside/$1"; }
+
+# A .bat run in the prefix, from stdin: what is done with Wine's own reg, regsvr32 and cscript.
+run_batch() {  # NAME
+  write_windows_file "$1"
+  in_prefix "$cmd_exe" /c "$win_inside\\$1" >>"$log" 2>&1
+}
+
+# The prefix's registry, asked through Wine's own reg (system.reg, the file Wine keeps it in, is written out only
+# every 30 seconds and when the prefix's last program ends): each key's `reg query`, in a file of its own.
+read_registry() {
+  rm -f "$inside"/registry-*.txt
+  run_batch registry.bat <<EOF || { echo "Could not run Wine's reg in the prefix. What Wine printed: $log" >&2; exit 1; }
+@echo off
+reg query "HKLM\\$uninstall_key" > "$win_inside\\registry-voices.txt" 2>nul
+reg query "HKLM\\$spoken_players_key" > "$win_inside\\registry-spoken-players.txt" 2>nul
+reg query "HKLM\\Software\\SapiFix" /v Certificate > "$win_inside\\registry-sapifix.txt" 2>nul
+reg query "HKLM\\Software\\Wow6432Node\\Blizzard Entertainment\\World of Warcraft" /s > "$win_inside\\registry-wow.txt" 2>nul
+exit /b 0
+EOF
+}
+
+registry_has() { grep -q '^HKEY_' "$inside/registry-$1.txt" 2>/dev/null; }  # KEY (voices, spoken-players, ...)
+registry_values() {  # KEY NAME: each of its values of that name, one a line
+  tr -d '\r' 2>/dev/null <"$inside/registry-$1.txt" | sed -n "s/^ *$2 *REG_[A-Z_]* *//p" || true
+}
+
 # The game folders (_retail_, _classic_, ...), in the usual place and where Battle.net says it put them.
 wow_folders() {
   local roots=("$prefix/drive_c/Program Files (x86)/World of Warcraft") path root folder
   while IFS= read -r path; do
     path=${path%\\}; path=${path%\\*}  # the game folder: its parent
     if root=$(linux_path "$path"); then roots+=("$root"); fi
-  done < <(reg_values 'Software\Wow6432Node\Blizzard Entertainment\World of Warcraft' InstallPath sub)
+  done < <(registry_values wow InstallPath)
   for root in "${roots[@]}"; do
     for folder in "$root"/_*_; do
       if [[ -d $folder ]]; then realpath "$folder"; fi
@@ -356,64 +417,59 @@ reg_untrust() {  # THUMBPRINT
   done
 }
 
-# Waits until World of Warcraft is closed: what it has loaded (the engine, SapiFix) cannot be replaced while it runs.
-wait_for_wow() {
-  local running
-  while running=$(pgrep -il '^wow[a-z]*\.exe$' | awk '{ print $2; exit }') && [[ -n $running ]]; do
-    echo "World of Warcraft is running ($running): close it first."
-    ask 'Press Enter when it is closed (Ctrl-C to stop). ' >/dev/null || { echo "No terminal to ask on: close it, then run this again." >&2; exit 2; }
-  done
-}
-
-# Runs a program in the prefix (in_prefix), what Wine prints into the log; with the voices' setup, which voice model
-# it is downloading shows from its own log as it goes (not every Proton passes a program's output on).
-run_showing_downloads() {
-  local run status
-  rm -f "$pack_log"
-  touch "$pack_log"
-  set +e
-  in_prefix "$@" >>"$log" 2>&1 &
-  run=$!
-  tail -q -c +1 -F --pid="$run" "$pack_log" 2>/dev/null | awk '
-    /Downloading https:\/\// { n = split($0, part, "/"); sub(/\r$/, "", part[n]); print "  downloading " part[n] " ..."; fflush() }'
-  wait "$run"
-  status=$?
-  set -e
-  cp -f "$pack_log" "$logs/voicepack-setup.log" 2>/dev/null || true
-  return "$status"
-}
-
-# A .bat run in the prefix (given Windows line ends), for what is done with Wine's own reg and regsvr32.
-run_batch() {  # NAME, its lines on stdin
-  sed 's/$/\r/' >"$inside/$1"
-  in_prefix "$cmd_exe" /c "$win_inside\\$1" >>"$log" 2>&1
-}
-
 echo "World of Warcraft's prefix: $prefix"
 echo "Run with $how."
 echo
 
+# ---- --dry-run: what it would do ---------------------------------------------------------------------------------
+
 if [[ -n $dry_run ]]; then
-  echo "Would run, in it:"
+  show() {  # what runs in the prefix, as it would run
+    local argv
+    prefix_argv "$@"
+    printf '    '; printf ' %q' "${argv[@]}"; echo
+  }
+  echo "Would do (--dry-run: nothing is run or changed):"
+  echo "  ask the prefix's registry (reg query) what is installed:"
+  show "$cmd_exe" /c "$win_inside\\registry.bat"
   case $mode in
     install|wizard)
-      printf '  the setup:'; printf ' %q' "${runner[@]}" "$win_inside\\QuestToSpeechVoices-Setup.exe"; echo
-      printf '  then reg import and regsvr32:'; printf ' %q' "${runner[@]}" "$cmd_exe" /c "$win_inside\\sapifix.bat"; echo ;;
+      if [[ -f $here/QuestToSpeechVoices-Setup.exe ]]; then
+        echo "  copy $here/QuestToSpeechVoices-Setup.exe into $inside"
+      elif [[ -n $setup_sha256 ]]; then
+        echo "  download $setup_url into $inside, and run it only if its SHA-256 is $setup_sha256"
+      else
+        echo "  download $latest_setup_url into $inside (no setup pinned: not checked)"
+      fi
+      echo "  run the voices' setup:"
+      show "$win_inside\\QuestToSpeechVoices-Setup.exe" "${setup_args[@]}"
+      echo "  copy sapifix.dll into $sapifix_dir"
+      echo "  trust the engine's certificate and SapiFix's, untrust the SapiFix certificate trusted before, note SapiFix's,"
+      echo "  turn DXCore off for each WoW game found (reg import), and register SapiFix (regsvr32):"
+      show "$cmd_exe" /c "$win_inside\\sapifix.bat"
+      echo "  write SET winePlatformTTS \"1\" into WTF/Config.wtf in each WoW game folder found" ;;
     uninstall)
-      printf '  the uninstaller, regsvr32 /u and reg import:'; printf ' %q' "${runner[@]}" "$cmd_exe" /c "$win_inside\\uninstall.bat"; echo ;;
+      echo "  run the voices' uninstaller and wait (up to 5 minutes) until it is done, unregister SapiFix (regsvr32 /u),"
+      echo "  untrust the engine's and SapiFix's certificates and turn DXCore back on (reg import):"
+      show "$cmd_exe" /c "$win_inside\\uninstall.bat"
+      echo "  remove $sapifix_dir, and the winePlatformTTS line from WTF/Config.wtf in each WoW game folder found"
+      echo "  (SapiFix and WoW's setting stay when the Spoken Players voicepack is installed too)" ;;
   esac
   exit 0
 fi
 
 mkdir -p "$logs" "$inside"
 : >"$log"
-rm -f "$inside/QuestToSpeechVoices-Wine.exe"  # an earlier release's helper
+# What it puts into the prefix to run there goes again at the end, whatever happens (its logs are in $logs).
+trap 'rm -rf "$inside"' EXIT
 
 # ---- uninstall ---------------------------------------------------------------------------------------------------
 
 if [[ $mode == uninstall ]]; then
+  wait_for_wow
+  read_registry
   shared=
-  if reg_has_key "$spoken_players_key"; then shared=1; fi
+  if registry_has spoken-players; then shared=1; fi
   if [[ -z $yes ]]; then
     if [[ -n $shared ]]; then
       echo "This takes the Quest To Speech voices and their engine out of this prefix. SapiFix and WoW's setting stay:"
@@ -425,20 +481,19 @@ if [[ $mode == uninstall ]]; then
     answer=$(ask 'Go on? [y/N] ') || { echo "No terminal to ask on: say --yes." >&2; exit 2; }
     [[ $answer == [yY]* ]] || { echo "Nothing changed."; exit 0; }
   fi
-  wait_for_wow
 
-  uninstaller=$(reg_values "$uninstall_key" UninstallString | head -1)
+  uninstaller=$(registry_values voices UninstallString | head -1)
   uninstaller=${uninstaller//\"/}
-  location=$(reg_values "$uninstall_key" InstallLocation | head -1)
+  location=$(registry_values voices InstallLocation | head -1)
   mapfile -t folders < <(wow_folders)
   {
     printf 'REGEDIT4\r\n\r\n'
     # The engine's certificate: the uninstaller untrusts it with crypt32; here too, in case Wine's did not.
-    if [[ -n $location ]] && engine_cer=$(linux_path "$location")/engine.cer && [[ -f $engine_cer ]]; then
+    if [[ -n $location ]] && engine_cer=$(linux_path "$location\\engine.cer") && [[ -f $engine_cer ]]; then
       reg_untrust "$(thumbprint "$engine_cer")"
     fi
     if [[ -z $shared ]]; then
-      old=$(reg_values 'Software\SapiFix' Certificate | head -1)
+      old=$(registry_values sapifix Certificate | head -1)
       if [[ -n $old ]]; then reg_untrust "$old"; fi
       printf '[-HKEY_LOCAL_MACHINE\\Software\\SapiFix]\r\n\r\n'
       for folder in "${folders[@]}"; do
@@ -448,6 +503,19 @@ if [[ $mode == uninstall ]]; then
       done
     fi
   } >"$inside/uninstall.reg"
+  # unins000.exe goes on in a copy of itself in %TEMP%: done when it has taken its uninstall key out. Waited for up to
+  # 5 minutes, a second at a time (Wine's cmd has no timeout command; its cscript has WScript.Sleep).
+  write_windows_file wait.vbs <<EOF
+Set shell = CreateObject("WScript.Shell")
+On Error Resume Next
+For i = 1 To 300
+  Err.Clear
+  shell.RegRead "HKLM\\$uninstall_key\\UninstallString"
+  If Err.Number <> 0 Then WScript.Quit 0
+  WScript.Sleep 1000
+Next
+WScript.Quit 13
+EOF
 
   if [[ -n $uninstaller ]]; then echo "Uninstalling the voices and their engine ..."
   else echo "The Quest To Speech voices are not installed in this prefix."; fi
@@ -455,16 +523,9 @@ if [[ $mode == uninstall ]]; then
   {
     echo '@echo off'
     if [[ -n $uninstaller ]]; then
-      # unins000.exe goes on in a copy of itself in %TEMP%: done when it has taken its uninstall key out.
       echo "\"$uninstaller\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
-      echo 'set n=0'
-      echo ':wait'
-      echo "reg query \"HKLM\\$uninstall_key\" >nul 2>&1"
-      echo 'if errorlevel 1 goto done'
-      echo 'set /a n+=1'
-      echo 'if %n% lss 3000 goto wait'
-      echo 'exit /b 13'
-      echo ':done'
+      echo "cscript //nologo \"$win_inside\\wait.vbs\""
+      echo 'if errorlevel 13 exit /b 13'
     fi
     if [[ -z $shared ]]; then echo "if exist \"$win_sapifix\" regsvr32 /u /s \"$win_sapifix\""; fi
     echo "reg import \"$win_inside\\uninstall.reg\""
@@ -473,7 +534,7 @@ if [[ $mode == uninstall ]]; then
   status=$?
   set -e
   if (( status == 13 )); then
-    echo "The voices' uninstaller did not finish. What Wine printed: $log" >&2
+    echo "The voices' uninstaller did not finish within 5 minutes. What Wine printed: $log" >&2
     exit 1
   elif (( status )); then
     echo "It did not finish (exit code $status). What Wine printed: $log" >&2
@@ -495,10 +556,10 @@ fi
 # ---- install -----------------------------------------------------------------------------------------------------
 
 wait_for_wow
+read_registry
 
 # 1. The voices' setup: beside this script when it is there, else this release's, downloaded and checked.
 setup=$inside/QuestToSpeechVoices-Setup.exe
-rm -f "$setup"
 download_failed="The download failed. Download QuestToSpeechVoices-Setup.exe yourself, put it beside this script, and run this again."
 if [[ -f $here/QuestToSpeechVoices-Setup.exe ]]; then
   cp "$here/QuestToSpeechVoices-Setup.exe" "$setup"
@@ -513,34 +574,28 @@ else
   fi
   if [[ -n $setup_sha256 ]]; then
     if [[ $(sha256 "$setup") != "$setup_sha256" ]]; then
-      rm -f "$setup"
       echo "The downloaded setup is not this release's file (its SHA-256 differs): not run, deleted." >&2
       exit 1
     fi
     echo "It is this release's file (SHA-256 $setup_sha256)."
   else
-    echo "The repository's copy of install.sh: the downloaded setup is not checked."
+    echo "No setup is pinned in this install.sh (a dev build): the downloaded setup is not checked."
   fi
 fi
 # A voices folder beside the setup (the models, for an install without downloading): linked, not copied.
-rm -rf "$inside/voices"
 if [[ -d $here/voices ]]; then ln -s "$(realpath "$here/voices")" "$inside/voices"; fi
 
-setup_args=("/LOG=$win_inside\\voicepack-setup.log")
 if [[ $mode == wizard ]]; then
   echo "The voices' setup opens next, in a window: follow it."
 else
-  setup_args+=(/VERYSILENT /SUPPRESSMSGBOXES /NORESTART)
   echo "Installing the voice engine and the voices. The first time downloads them (about 2 GB, some minutes); after"
   echo "that, only those that changed."
 fi
-had_voices=
-if reg_has_key "$uninstall_key"; then had_voices=1; fi
 if run_showing_downloads "$win_inside\\QuestToSpeechVoices-Setup.exe" "${setup_args[@]}"; then
   echo "The voices are installed."
 else
   status=$?
-  if [[ -z $had_voices ]]; then
+  if ! registry_has voices; then
     echo "The voices' setup did not finish (exit code $status), and no voices are installed." >&2
     echo "Its log: $logs/voicepack-setup.log  What Wine printed: $log" >&2
     exit 1
@@ -552,9 +607,9 @@ fi
 # 2. The certificates and SapiFix. The engine's certificate: the setup trusts it with crypt32; it is written into the
 # stores' registry keys here too, in case Wine's crypt32 did not keep it. Where the setup put it, its log says.
 location=$(tr -d '\r' <"$pack_log" | sed -n 's/.*Dest filename: \(.*\)\\engine\.cer$/\1/p' | tail -1)
-[[ -n $location ]] || location=$(reg_values "$uninstall_key" InstallLocation | head -1)
+[[ -n $location ]] || location=$(registry_values voices InstallLocation | head -1)
 engine_cer=
-if [[ -n $location ]] && engine_cer=$(linux_path "$location")/engine.cer && [[ -f $engine_cer ]]; then
+if [[ -n $location ]] && engine_cer=$(linux_path "$location\\engine.cer") && [[ -f $engine_cer ]]; then
   :
 else
   engine_cer=
@@ -562,7 +617,7 @@ else
 fi
 
 new=$(thumbprint "$cer")
-old=$(reg_values 'Software\SapiFix' Certificate | head -1)
+old=$(registry_values sapifix Certificate | head -1)
 mapfile -t folders < <(wow_folders)
 {
   printf 'REGEDIT4\r\n\r\n'

@@ -39,8 +39,8 @@ changed are downloaded.
 | `bash install.sh --uninstall` | takes it out: the voices, their engine, and SapiFix and WoW's setting unless Spoken Players uses them too |
 | `bash install.sh --dry-run` | says what it would run, and runs nothing |
 
-Bottles: `install.sh` runs the bottle's own runner; if it cannot find it, give the bottle with `--prefix` and have
-`wine` installed.
+Bottles: `install.sh` runs everything with the runner the bottle uses (its `bottle.yml`), never another Wine, which
+would upgrade the bottle; if that runner is not installed in Bottles, it says so and stops.
 
 ## Needs
 
