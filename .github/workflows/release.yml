@@ -7,7 +7,8 @@
 #   Run workflow (Actions tab)           -> the pre-release "Test build" (tag test-build), replaced on each run
 # Everything the build takes in is pinned: the actions by commit, the downloads (onnxruntime, espeak-ng, Inno Setup) by
 # SHA-256. To update one, change its version and its commit or hash together.
-# The zip holds the engine only (no voices): unzip it, put voice packs in styles\ and models\, run install.ps1 as admin.
+# The zip holds the engine only (no voices) and voices-list\ (the setup's voices list): unzip it, run install.ps1 -Download
+# (the voices from Hugging Face, checked by SHA-256), then install.ps1 -LocalCert as admin (README: without the setup).
 # The setup's voices: installer/voices-info.txt, voices-version.txt and voices-source.json (while that is a placeholder, the
 # setup has no voices: tools/Build-Installer.ps1 only warns).
 name: Release
@@ -19,6 +20,10 @@ on:
 
 permissions:
   contents: write
+  # Build provenance (actions/attest): mint the OIDC token for Sigstore, store the attestation and its artifact record.
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 defaults:
   run:
@@ -91,6 +96,9 @@ jobs:
           Copy-Item deps\ort\ThirdPartyNotices.txt "$pkg\licenses\onnxruntime-ThirdPartyNotices.txt"
           Copy-Item LICENSE "$pkg\licenses\espeak-ng-GPL-3.0.txt"
           Copy-Item licenses\* "$pkg\licenses"   # the voices' terms: LICENSE-BREEZE, NOTICE, StyleTTS2 MIT (LICENSING.md)
+          # For install.ps1 -Download (an install without the setup): the voices list the setup is built from.
+          New-Item "$pkg\voices-list" -ItemType Directory -Force | Out-Null
+          Copy-Item installer\voices-info.txt, installer\voices-source.json, installer\voices-version.txt "$pkg\voices-list"
           Set-Content "$pkg\VERSION" "$env:VERSION ($($env:GITHUB_SHA.Substring(0, 7)))"
           # 7-Zip, not Compress-Archive: Windows PowerShell 5.1's writes backslashes as path separators.
           Push-Location $pkg; 7z a -tzip -mx=9 ..\..\QuestToSpeechEngine.zip * | Out-Null; $code = $LASTEXITCODE; Pop-Location
@@ -115,6 +123,17 @@ jobs:
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'test-build' }
           & wine\Build-Wine.ps1 -Out linux -Setup setup\QuestToSpeechVoices-Setup.exe -Tag $tag
           Get-Item linux\QuestToSpeechVoices-Linux.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      # Signed build provenance for what is published (and the engine's DLLs in it): anyone can check that a file came
+      # from this repository's workflow at this commit, with gh attestation verify <file> -R <this repository>.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: |
+            QuestToSpeechEngine.zip
+            setup/QuestToSpeechVoices-Setup.exe
+            linux/QuestToSpeechVoices-Linux.zip
+            pkg/QuestToSpeechEngine/*.dll
 
       - name: Publish the test build
         if: github.ref_type != 'tag'
@@ -149,6 +168,13 @@ jobs:
 
             - **Windows:** close World of Warcraft, then run `QuestToSpeechVoices-Setup.exe`.
             - **Linux:** unzip `QuestToSpeechVoices-Linux.zip` and run `bash install.sh` in its folder.
+            - **Windows, without the setup:** unzip `QuestToSpeechEngine.zip`, run `.\install.ps1 -Download` in its folder, then
+              `.\install.ps1 -LocalCert` from an administrator PowerShell. Every step is a script you can read first; see
+              [Installing without the setup](https://github.com/androosio/quest-to-speech-engine#installing-without-the-setup).
+
+            Every file here comes with a signed build provenance attestation: with the GitHub CLI,
+            `gh attestation verify <file> -R androosio/quest-to-speech-engine` checks that it was built by this repository's
+            release workflow, and shows the commit.
 
             > **Windows may say "Windows protected your PC" when you run the setup.** The setup is not yet signed with a
             > certificate Windows recognises, so SmartScreen warns about it; the warning is about the signature, not about

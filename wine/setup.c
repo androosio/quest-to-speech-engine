@@ -258,7 +258,7 @@ static DWORD run_setup(const WCHAR *setup)
     {
         swprintf(setup_log, MAX_PATH, L"%ls\\voicepack-setup.log", log_dir);
         swprintf(command, ARRAY_SIZE(command), L"\"%ls\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART \"/LOG=%ls\"", setup, setup_log);
-        say(L"Installing the voices silently (the first time downloads them, about 1.2 GB: some minutes) ...");
+        say(L"Installing the voices silently (the first time downloads them, about 2 GB: some minutes) ...");
     }
 
     if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process))
@@ -974,7 +974,7 @@ int wmain(int argc, WCHAR **argv)
 
     if (!quiet && ask(MB_ICONINFORMATION | MB_OKCANCEL,
             L"This gets the Quest To Speech voices talking in World of Warcraft on Linux.\n\n"
-            L"1. The voices' own setup opens%ls: it installs the voice engine and downloads the voices (about 1.2 GB).\n"
+            L"1. The voices' own setup opens%ls: it installs the voice engine and downloads the voices (about 2 GB).\n"
             L"2. Then SapiFix is added, which WoW's speech needs under Wine and Proton.\n"
             L"3. Last, it checks that the voices speak (silently).",
             voicepack ? L"" : L" (not this time: /novoicepack)") != IDOK)

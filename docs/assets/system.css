@@ -479,12 +479,11 @@ html[data-buttons="arrow"] { --btn-glyph: url("data:image/svg+xml,%3Csvg xmlns='
   .btn-row > .btn--secondary { background: none; border-color: transparent; text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--line-strong); }
   .section-head--split > .btn { width: 100%; }
 }
-.link { display: inline-flex; align-items: center; gap: var(--s-2); font-weight: 500; color: var(--ink);
-        text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 4px;
-        transition: text-decoration-color var(--dur) var(--ease); }
-.link:hover { text-decoration-color: currentColor; }
-.link::after { content: "\2192"; display: inline-block; text-decoration: none; transition: transform var(--dur) var(--ease); }
-@media (hover: hover) and (pointer: fine) { .link:hover::after { transform: translateX(3px); } }
+/* a link in running text: plain inline text that wraps with the sentence, underlined, no glyph after it */
+.link { font-weight: 500; color: var(--ink);
+        text-decoration: underline; text-decoration-color: color-mix(in oklab, var(--action) 55%, transparent);
+        text-decoration-thickness: 1.5px; text-underline-offset: 3px; transition: text-decoration-color var(--dur) var(--ease); }
+.link:hover { text-decoration-color: var(--action); }
 .pill { display: inline-flex; align-items: center; gap: var(--s-2); height: 32px; padding: 0 var(--s-3);
         border-radius: 999px; border: 1px solid var(--line); background: var(--card);
         font-size: var(--t-label); color: var(--ink); }
@@ -1037,12 +1036,12 @@ footer.closing.g2 > .wrap { grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
   .close__word { font-size: clamp(56px, 19vw, 96px); }
 }
 /* a phone: every link and control outside a line of running text is a 44px target (the bar's name, the
-   footer's links, its legal row and credits line, a text link, the pill, a small button, the socials);
+   footer's links, its legal row and credits line, the pill, a small button, the socials);
    a footer list of links loses its gap, since each row is now its own 44px (a plain row in it, "Two days'
    notice", is 44px too, so the rows keep one rhythm); a pill that is only a label keeps its 32px */
 @media (max-width: 639px) {
   :root { --btn-h-sm: 44px; }
-  .nav__logo, .footer__mark, .link, :is(a, button).pill { min-height: 44px; }
+  .nav__logo, .footer__mark, :is(a, button).pill { min-height: 44px; }
   :is(a, button).pill { height: auto; }
   .footer ul:has(> li > a) { gap: 0; }
   .footer ul:has(> li > a) > li:not(:has(> a)) { display: flex; align-items: center; min-height: 44px; }

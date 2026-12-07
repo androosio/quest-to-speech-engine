@@ -21,6 +21,12 @@ so it needs no PowerShell and also installs under Wine. Keep the two in step (th
                            # one voice per styles\<model> folder already in -App (all voices removed first, so the
                            # tokens always match the folders)
   install.ps1 -Unregister  # its uninstaller: the voices, the engine's COM class and the certificates, files kept
+Without the setup (README, "Installing without the setup"), from the unzipped QuestToSpeechEngine.zip or a build:
+  install.ps1 -Download    # no admin: the voices from Hugging Face into models\ and styles\ beside the engine, each file
+                           # checked by its SHA-256 in voices-list\voices-info.txt (installer\ in a checkout); files
+                           # already there and matching are kept, so it carries on where a stopped run left off
+  install.ps1 -LocalCert   # admin: install them, signing the engine's DLLs with a certificate made on this PC (its
+                           # private key deleted straight after) instead of trusting the release's engine.cer
 -App is the install folder (default: where the setup installed the voices, if it did and another folder was chosen
 there; else C:\Program Files\StyleTTS2 Voices, the default until v1.0.0, if the engine is there or the old Spoken
 Players voicepack is in today's default; else C:\Program Files\Quest To Speech); -LogFile records the run (a transcript).
@@ -33,8 +39,9 @@ Players voicepack is in today's default; else C:\Program Files\Quest To Speech);
 # -LivelyBlend (default 50, 2026-12-05): how much of each voice's lively style is mixed into its calm one (lively.txt per voice overrides).
 # -IdleMinutes: unload a model unused for this long (0 = never). Each loaded c5 model is ~195 MB in WoW; a reload ~0.55 s.
 param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$ShoutStrong = 80, [int]$LivelyBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
-      [switch]$Register, [switch]$Unregister, [string]$App, [string]$LogFile)
+      [switch]$Register, [switch]$Unregister, [string]$App, [string]$LogFile, [switch]$Download, [switch]$LocalCert)
 $ErrorActionPreference = 'Stop'
+if ($LocalCert -and $Register) { throw '-LocalCert signs while copying the engine: not with -Register (that one trusts engine.cer)' }
 # The install folder: the setup's, as its uninstall entry has it (the player may have chosen another folder there; its
 # AppGuid is in installer/common.iss), so this script and the setup still find each other's install.
 if (-not $App) {
@@ -58,6 +65,68 @@ $Tokens = 'HKLM:\SOFTWARE\Microsoft\Speech\Voices\Tokens'
 $ClsKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
 
 function Pretty($m) { (Get-Culture).TextInfo.ToTitleCase(($m -replace '_', ' ')) }
+
+if ($Download) {
+    # The voices the setup would install, into $Src in this script's layout (models\, styles\<voice>\), from the list
+    # the setup is built from: voices-list\ in the release zip, installer\ in a checkout. As Build-Installer.ps1 maps
+    # them: <group>/<model>.onnx and .interj -> models\, <group>/styles/<voice>/<file> -> styles\<voice>\<file>.
+    $list = Join-Path $PSScriptRoot 'voices-list'
+    if (-not (Test-Path (Join-Path $list 'voices-info.txt'))) { $list = Join-Path $PSScriptRoot 'installer' }
+    $info = Join-Path $list 'voices-info.txt'
+    if (-not (Test-Path $info)) { throw "no voices-list\voices-info.txt beside this script (it comes in QuestToSpeechEngine.zip)" }
+    # The repository and commit the list was read from (its header: "hf <repo> at <commit>"), else voices-source.json's.
+    $header = Select-String -Path $info -Pattern '\bhf (\S+) at ([0-9a-f]{40})\b' | Select-Object -First 1
+    if ($header) {
+        $repo, $rev = $header.Matches[0].Groups[1].Value, $header.Matches[0].Groups[2].Value
+    } else {
+        $source = Get-Content (Join-Path $list 'voices-source.json') -Raw | ConvertFrom-Json
+        $repo = $source.repo; $rev = if ($source.revision) { $source.revision } else { 'main' }
+    }
+    $files = @(foreach ($line in Get-Content $info) {
+        if ($line -match '^\s*(#|$)') { continue }
+        $hash, $size, $path = $line.Trim() -split '\s+', 3
+        $p = $path -split '/'
+        if ($p.Count -eq 2 -and ($p[1] -like '*.onnx' -or $p[1] -like '*.interj')) { $dest = "models\$($p[1])" }
+        elseif ($p.Count -eq 4 -and $p[1] -eq 'styles') { $dest = "styles\$($p[2])\$($p[3])" }
+        else { throw "voices-info.txt: not <group>/<model>.onnx, .interj or <group>/styles/<voice>/<file>: $path" }
+        [pscustomobject]@{ Hash = $hash.ToLower(); Size = [long]$size; Path = $path; Dest = $dest }
+    })
+    if (-not $files) { throw "$info lists no files" }
+    $total = ($files | Measure-Object Size -Sum).Sum
+    Write-Host ("{0} files ({1:N2} GB) from https://huggingface.co/{2} at {3}, into {4}" -f $files.Count, ($total / 1GB), $repo, $rev.Substring(0, [Math]::Min(7, $rev.Length)), $Src)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $web = New-Object Net.WebClient
+    $got = 0; $kept = 0; $n = 0
+    foreach ($f in $files) {
+        $n++
+        $to = Join-Path $Src $f.Dest
+        if ((Test-Path -LiteralPath $to) -and (Get-Item -LiteralPath $to).Length -eq $f.Size -and
+            (Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash.ToLower() -eq $f.Hash) { $kept++; continue }
+        New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+        $url = "https://huggingface.co/$repo/resolve/$rev/$($f.Path)"
+        if ($f.Size -ge 10MB) { Write-Host ("  [{0}/{1}] {2} ({3:N0} MB)" -f $n, $files.Count, $f.Path, ($f.Size / 1MB)) }
+        for ($try = 1; ; $try++) {
+            try {
+                $web.DownloadFile($url, "$to.part")
+                $sha = (Get-FileHash -LiteralPath "$to.part" -Algorithm SHA256).Hash.ToLower()
+                if ($sha -ne $f.Hash) { throw "its SHA-256 is $sha, the list has $($f.Hash)" }
+                Move-Item -LiteralPath "$to.part" $to -Force
+                break
+            } catch {
+                Remove-Item -LiteralPath "$to.part" -ErrorAction SilentlyContinue
+                if ($try -ge 3) { throw "$url failed 3 times: $($_.Exception.Message)" }
+                Write-Warning "$($f.Path): $($_.Exception.Message) (trying again)"
+                Start-Sleep -Seconds (5 * $try)
+            }
+        }
+        $got++
+    }
+    # The voices' version beside them, as the setup installs it: the version voice, by which the addon tells older voices.
+    Copy-Item (Join-Path $list 'voices-version.txt') $Src -Force
+    Write-Host "$got downloaded, $kept there already; every file matches the list."
+    Write-Host "Now install them from an administrator PowerShell, with WoW closed:  & `"$PSCommandPath`" -LocalCert"
+    return
+}
 
 if ($Test -and -not $Child) {
     # Run the test in a child process: SAPI keeps the engine DLL loaded in whatever process speaks, which would block
@@ -128,14 +197,18 @@ if ($Remove -or $Unregister) {
 
 if (-not (Test-Path (Join-Path $Src 'st2sapi.dll'))) { throw "no build at $Src" }
 $releaseCer = Join-Path $Src 'engine.cer'
+# -LocalCert: the release's engine.cer is not trusted or installed; the DLLs are signed here as a dev build's are.
+$useRelease = (Test-Path $releaseCer) -and -not $LocalCert
 if ($Register) {
     # The setup has put the files in place: a setup only ever installs a release, signed with its build's certificate.
     if (-not (Test-Path $releaseCer)) { throw "no engine.cer in ${App}: -Register is for a release (signed) install" }
 } else {
     New-Item -ItemType Directory -Force $App | Out-Null
     Remove-ReleaseCertificate  # the previous install's, if any (a dev build replacing a release, or a new certificate)
-    Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav'
-    if (-not (Test-Path $releaseCer)) { Remove-Item (Join-Path $App 'engine.cer') -ErrorAction SilentlyContinue }
+    Copy-Item (Join-Path $Src '*') $App -Recurse -Force -Exclude '*.obj', '*.exp', '*.lib', '*.wav', 'voices-list'
+    # Copy-Item keeps the read-only attribute (files from a read-only place): the setup would then ask about each one.
+    Get-ChildItem $App -Recurse -File | Where-Object { $_.IsReadOnly } | ForEach-Object { $_.IsReadOnly = $false }
+    if (-not $useRelease) { Remove-Item (Join-Path $App 'engine.cer') -ErrorAction SilentlyContinue }
     # No version beside these voices: none from an earlier install either (it would be another set's).
     if (-not (Test-Path (Join-Path $Src 'voices-version.txt'))) { Remove-Item (Join-Path $App 'voices-version.txt') -ErrorAction SilentlyContinue }
 }
@@ -145,7 +218,7 @@ if ($Register) {
 # and Trusted Publishers), signs every DLL here that has no valid signature; then its private key is deleted, so it
 # can sign nothing else, ever. -Remove takes the certificates out again.
 Remove-OurCertificates
-if (Test-Path $releaseCer) {
+if ($useRelease) {
     $release = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $releaseCer
     foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') { Import-Certificate -FilePath $releaseCer -CertStoreLocation $store | Out-Null }
     Write-Host "trusted the release certificate $($release.Thumbprint) ($($release.Subject))"
@@ -162,13 +235,18 @@ $cer = Join-Path $env:TEMP 'st2_engine.cer'
 Export-Certificate -Cert $cert -FilePath $cer | Out-Null
 foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') { Import-Certificate -FilePath $cer -CertStoreLocation $store | Out-Null }
 foreach ($f in Get-ChildItem $App -Filter *.dll) {
-    if ((Get-AuthenticodeSignature $f.FullName).Status -ne 'Valid') {
+    $sig = Get-AuthenticodeSignature $f.FullName
+    # -LocalCert re-signs the release's DLLs too (their certificate is not trusted here), all but Microsoft's onnxruntime.
+    $microsoft = $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -like '*O=Microsoft Corporation*'
+    if ($sig.Status -ne 'Valid' -or ($LocalCert -and -not $microsoft)) {
         $sig = Set-AuthenticodeSignature -FilePath $f.FullName -Certificate $cert -HashAlgorithm SHA256
+        if ($sig.Status -ne 'Valid') { throw "signing $($f.Name) failed: $($sig.Status) $($sig.StatusMessage)" }
         Write-Host "signed $($f.Name): $($sig.Status)"
-    } else { Write-Host "$($f.Name): already signed" }
+    } else { Write-Host "$($f.Name): already signed by $($sig.SignerCertificate.Subject)" }
 }
 Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
 Remove-Item $cer
+Write-Host "signed with a certificate made on this PC; its private key is deleted, so it can sign nothing else"
 }
 
 $dll = Join-Path $App 'st2sapi.dll'
