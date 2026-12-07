@@ -59,8 +59,8 @@ html:not([data-motion="off"]) .btn:active { transform: translateY(1px) scale(.98
 /* the arrow: the text arrow (.btn--arrow, .link) nudges 3px; the drawn arrow (.m-arrow) grows its
    stem and moves its head 3px, the way a good product site's "Learn more" does. The pointer's move
    only for a fine pointer; keyboard focus shows it anywhere */
-html:not([data-motion="off"]) :is(.btn--arrow, .link)::after { transition: transform var(--m-out) var(--m-ease); }
-html:not([data-motion="off"]) :is(.btn--arrow, .link):focus-visible::after { transform: translateX(3px); transition-duration: var(--m-in); }
+html:not([data-motion="off"]) .btn--arrow::after { transition: transform var(--m-out) var(--m-ease); }
+html:not([data-motion="off"]) .btn--arrow:focus-visible::after { transform: translateX(3px); transition-duration: var(--m-in); }
 .m-arrow { width: 12px; height: 12px; flex: none; overflow: visible; fill: none; stroke: currentColor; stroke-width: 1.6;
            stroke-linecap: round; stroke-linejoin: round; }
 .m-arrow__stem { opacity: 0; transform: scaleX(.2); transform-origin: 1px 50%; transform-box: fill-box;
@@ -81,8 +81,8 @@ html:not([data-motion="off"]) a.pill:hover { background: color-mix(in oklab, var
 /* ---------------------------------------------------------------- links: an underline that draws */
 /* .link and links in running text: a rest line, and the ink line draws left to right on hover and
    leaves to the right. A link in a sentence rests on its own colour at 45% (about 3.3:1 on its
-   ground), so it reads as a link even when it is the same colour as the text (WCAG 1.4.1); .link
-   and .m-link carry an arrow or sit alone and rest on the faint hairline */
+   ground), so it reads as a link even when it is the same colour as the text (WCAG 1.4.1); .link (a
+   link in a sentence, no arrow) rests on the accent at 55%; .m-link sits alone on the faint hairline */
 html:not([data-motion="off"]) :is(.link, .m-link, p a:not([class]), .footer ul a, .footer .link) {
   text-decoration: none;
   background-image: linear-gradient(currentColor, currentColor), linear-gradient(var(--m-rest, var(--line-strong)), var(--m-rest, var(--line-strong)));
@@ -93,14 +93,13 @@ html:not([data-motion="off"]) :is(.link, .m-link, p a:not([class]), .footer ul a
 }
 /* set on its own rule: the shared rule above is (0,3,1) through :is(.footer .link) and would win */
 html:not([data-motion="off"]) p a:not([class]) { --m-rest: color-mix(in oklab, currentColor 45%, transparent); }
+/* a .link that wraps gets its line under each of its lines, not one line stretched over them all */
+html:not([data-motion="off"]) .link { --m-rest: color-mix(in oklab, var(--action) 55%, transparent);
+  -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 html:not([data-motion="off"]) :is(.footer ul a, .m-link--bare):not(:hover, :focus-visible) { background-size: 0% 1px, 0% 1px; }
 html:not([data-motion="off"]) :is(.link, .m-link, p a:not([class]), .footer ul a, .footer .link):is(:hover, :focus-visible) {
   background-size: 100% 1px, 100% 1px; background-position: left 0 bottom 0, 0 100%; transition-duration: var(--m-in);
 }
-/* the link's arrow is not underlined: the line runs under the words only */
-html:not([data-motion="off"]) .link { background-size: 0% 1px, calc(100% - 1em - var(--s-2)) 1px; }
-html:not([data-motion="off"]) .link:is(:hover, :focus-visible) { background-size: calc(100% - 1em - var(--s-2)) 1px, calc(100% - 1em - var(--s-2)) 1px; }
-html:not([data-motion="off"]) .link, html:not([data-motion="off"]) .link:is(:hover, :focus-visible) { background-position: 0 100%, 0 100%; }
 html:not([data-motion="off"]) .footer ul a:hover { color: var(--ink); }
 
 /* ---------------------------------------------------------------- navigation */
