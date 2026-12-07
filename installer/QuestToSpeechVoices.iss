@@ -69,7 +69,7 @@ FinishedLabel=Start World of Warcraft with the Quest To Speech addon.%n%nWoW loo
 
 [Files]
 ; The release package as the zip has it, but install.ps1 from this commit (kept for a manual reinstall or -Test).
-Source: "{#Engine}\*"; DestDir: "{app}"; Excludes: "install.ps1,*.obj,*.exp,*.lib,*.pdb,*.wav,st2say.exe,\models,\styles"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Engine}\*"; DestDir: "{app}"; Excludes: "install.ps1,*.obj,*.exp,*.lib,*.pdb,*.wav,st2say.exe,\models,\styles,\voices-list"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RepoRoot}\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; (The voices' small files: in voices.iss.)
 

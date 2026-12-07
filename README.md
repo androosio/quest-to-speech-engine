@@ -89,13 +89,39 @@ signing key (2026-12-03): a key every install trusted could, if it leaked, sign 
   (`tools/Sign-Release.ps1`). Its public part ships as `engine.cer`; the setup has the PC trust it (Trusted Root and
   Trusted Publishers), with no PowerShell, on Windows and under Wine alike. An update untrusts the previous release's
   certificate; uninstalling removes it.
-- **A dev build** (`install.ps1`, no `engine.cer`): a certificate made on the PC, its private key deleted straight
-  after signing.
+- **A dev build** (`install.ps1`, no `engine.cer`), or `install.ps1 -LocalCert`: a certificate made on the PC, its
+  private key deleted straight after signing.
 - The setup itself is unsigned, so Windows shows "Windows protected your PC" when it is run. Only a certificate from a
   public authority changes that (and only once Windows has seen enough downloads).
 
-To install a release by hand: unzip, add the voice packs (`styles\<model>\`, `models\`), then run `install.ps1` from
-an admin PowerShell. Or run the setup.
+## Installing without the setup
+
+For anyone who would rather not run an unsigned .exe, or trust a certificate made by someone else. Every step is a
+PowerShell script you can read first, and nothing from this project goes into the PC's certificate stores.
+
+1. Download `QuestToSpeechEngine.zip` from the release and unzip it. It holds the engine (signed at build time;
+   `-LocalCert` signs it again below), `install.ps1` and `voices-list\` (the voices list the setup is built from).
+2. In a PowerShell window (no admin needed), in that folder:
+
+       Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+       .\install.ps1 -Download
+
+   This downloads the voices (about 2 GB) from Hugging Face at the commit in `voices-list\voices-info.txt`, and checks
+   each file's SHA-256 against that list. If it stops, run it again: files already downloaded and matching are kept.
+3. Close WoW. In an **administrator** PowerShell, in the same folder:
+
+       Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+       .\install.ps1 -LocalCert
+
+   This copies everything to `C:\Program Files\Quest To Speech` (`-App` for another folder) and registers the voices.
+   WoW only loads a signed engine, so the script creates a certificate on your PC and trusts it. It then signs the
+   engine's DLLs with it and deletes the private key, so the certificate can't sign anything else. The release's
+   `engine.cer` is not used.
+
+To remove it: `.\install.ps1 -Remove` (admin). It deletes the folder, the voices and the certificate.
+
+To build the engine yourself as well, see Building. Then `install.ps1 -Download` puts the voices beside your build,
+taking the list from `installer\`, and `install.ps1` signs the build on your PC, since a build has no `engine.cer`.
 
 ## The setup
 
