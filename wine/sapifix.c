@@ -17,7 +17,7 @@
  *  - a whole SpStream, whose BindToFile writes (or reads) a WAV file.
  *
  * Wine's registration of sapi.dll (on every Proton update) keeps a TreatAs key, so this stays.
- * Nothing here is for Windows, whose SAPI does all of it; setup.c installs it, in a Wine prefix only.
+ * Nothing here is for Windows, whose SAPI does all of it; install.sh installs it, in a Wine prefix only.
  * Log: %LOCALAPPDATA%\SapiFix\sapifix.log (each line's text only while a file named `verbose`
  * sits beside it).
  */

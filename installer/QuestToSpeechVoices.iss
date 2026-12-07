@@ -1216,7 +1216,7 @@ begin
                        'Warcraft will not load. The voices were not registered.', mbError, MB_OK, IDOK);
     Exit;
   end;
-  { Registered all the same: under Wine, whose crypt32 may not keep it, wine\setup.c trusts it after this setup. }
+  { Registered all the same: under Wine, whose crypt32 may not keep it, wine/install.sh trusts it after this setup. }
   if not TrustEngineCertificate then
     SuppressibleMsgBox('Could not trust the voice engine''s certificate (engine.cer), so World of Warcraft may ' +
                        'not load it: run this setup again.', mbError, MB_OK, IDOK);

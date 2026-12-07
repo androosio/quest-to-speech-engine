@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Builds what WoW players on Linux need: QuestToSpeechVoices-Linux.zip, holding
-    QuestToSpeechVoices-Wine.exe (with sapifix.dll, signed, inside it), install.sh and README.md.
-    By default into out-wine\. Ported from the Spoken Players voicepack's wine\Build-Wine.ps1 (GPL-3.0).
+    Builds what WoW players on Linux need: QuestToSpeechVoices-Linux.zip, holding install.sh, sapifix.dll (signed),
+    sapifix.cer and README.md. By default into out-wine\. Ported from the Spoken Players voicepack's
+    wine\Build-Wine.ps1 (GPL-3.0).
 
 .DESCRIPTION
     Needs Visual Studio's C++ build tools (MSVC and the Windows SDK: the "Desktop development with
@@ -13,19 +13,19 @@
       2. Signs it as install.ps1 signs a dev engine (WoW loads no SAPI DLL whose
          signature it does not trust): a self-signed certificate for code signing only, made for this
          build, its private key deleted straight after. Unlike the engine's, it is never trusted on
-         this PC: SapiFix is for Wine prefixes only, where QuestToSpeechVoices-Wine.exe trusts it.
-         Its public part (sapifix.cer) goes into the .exe.
-      3. Compiles QuestToSpeechVoices-Wine.exe (setup.c, setup.rc: the icon, sapifix.dll and
-         sapifix.cer as resources).
-      4. Zips the .exe, install.sh and README.md into one folder, QuestToSpeechVoices-Linux.
+         this PC: SapiFix is for Wine prefixes only, where install.sh trusts it. Its public part is
+         sapifix.cer.
+      3. Writes the zip's install.sh: the repository's, with the SHA-256 of sapifix.dll and sapifix.cer
+         (and with -Setup -Tag, the setup's address and SHA-256) filled in.
+      4. Zips install.sh, sapifix.dll, sapifix.cer and README.md into one folder, QuestToSpeechVoices-Linux.
          A zip made on Windows keeps no Unix permissions, so players run it with `bash install.sh`.
 
     What it builds is GPL-3.0-or-later, as the engine is: hand out its source with it (LICENSE).
     The intermediate files are in out-wine\build\ (not in git).
 
-    -Setup <QuestToSpeechVoices-Setup.exe> -Tag <release tag>: the voices' setup this .exe goes with (the release
-    workflow passes the one it has just built). The .exe then downloads that release's setup, not the latest, and runs
-    it only if its SHA-256 is this file's. Without them (a dev build) it downloads the latest release's, unchecked.
+    -Setup <QuestToSpeechVoices-Setup.exe> -Tag <release tag>: the voices' setup this zip goes with (the release
+    workflow passes the one it has just built). install.sh then downloads that release's setup, not the latest, and
+    runs it only if its SHA-256 is this file's. Without them (a dev build) it downloads the latest release's, unchecked.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File wine\Build-Wine.ps1
@@ -61,7 +61,6 @@ try {
     Remove-Item $probe -ErrorAction SilentlyContinue
 }
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw "vcvars64.bat gave no cl.exe ($vcvars)" }
-if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) { throw 'No rc.exe: the Windows SDK is missing from the C++ build tools.' }
 
 function Invoke-Tool([string]$tool, [string[]]$arguments) {
     & $tool @arguments
@@ -105,43 +104,37 @@ $signer = (Get-AuthenticodeSignature -FilePath $dll).SignerCertificate
 if (-not $signer -or $signer.Thumbprint -ne $cert.Thumbprint) { throw "sapifix.dll did not get signed" }
 Write-Host "sapifix.dll signed: $($cert.Thumbprint) (private key deleted)"
 
-# ---- 3. QuestToSpeechVoices-Wine.exe ----------------------------------------------------------
+# ---- 3. the zip's install.sh: what it installs, pinned by SHA-256 --------------------------------
 
-# The setup it downloads, pinned (setup-pin.h, for setup.c): that release's file, by its SHA-256.
-$pinFlags = @()
+# install.sh runs in bash: Windows line ends would break it (.gitattributes keeps it LF).
+$script = [IO.File]::ReadAllText((Join-Path $Wine 'install.sh'))
+if ($script.Contains("`r")) {
+    throw 'wine\install.sh has Windows line ends (CRLF): bash would fail on it. Check it out again with LF.'
+}
+$pins = [ordered]@{
+    sapifix_sha256    = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLower()
+    sapifixcer_sha256 = (Get-FileHash -LiteralPath $cer -Algorithm SHA256).Hash.ToLower()
+}
+# The setup it downloads: that release's file, by its SHA-256.
 if ($Setup -or $Tag) {
     if (-not $Setup -or -not $Tag) { throw '-Setup and -Tag go together' }
     if ($Tag -notmatch '^[A-Za-z0-9._-]+$') { throw "not a release tag: $Tag" }
-    $sha = (Get-FileHash -LiteralPath (Resolve-Path $Setup).Path -Algorithm SHA256).Hash.ToLower()
-    $url = "https://github.com/androosio/quest-to-speech-engine/releases/download/$Tag/QuestToSpeechVoices-Setup.exe"
-    Set-Content (Join-Path $Build 'setup-pin.h') -Encoding ASCII -Value @(
-        '/* Written by wine\Build-Wine.ps1 for this build: do not edit. */',
-        "#define SETUP_URL L`"$url`"",
-        "#define SETUP_SHA256 L`"$sha`"")
-    $pinFlags = @('/DHAVE_SETUP_PIN', "/I$Build")
-    Write-Host "the setup it downloads: $url (SHA-256 $sha)"
+    $pins.setup_url = "https://github.com/androosio/quest-to-speech-engine/releases/download/$Tag/QuestToSpeechVoices-Setup.exe"
+    $pins.setup_sha256 = (Get-FileHash -LiteralPath (Resolve-Path $Setup).Path -Algorithm SHA256).Hash.ToLower()
+    Write-Host "the setup it downloads: $($pins.setup_url) (SHA-256 $($pins.setup_sha256))"
 } else {
-    Write-Warning 'no -Setup/-Tag: this .exe downloads the latest release''s setup and does not check it (a dev build)'
+    Write-Warning 'no -Setup/-Tag: install.sh downloads the latest release''s setup and does not check it (a dev build)'
 }
-
-$exe = Join-Path $Build 'QuestToSpeechVoices-Wine.exe'
-$res = Join-Path $Obj 'setup.res'
-Push-Location $Wine  # setup.rc names its files from here (..\out-wine\build, ..\installer\art)
-try {
-    Invoke-Tool rc.exe @('/fo', $res, 'setup.rc')
-    Invoke-Tool cl.exe ($cflags + $pinFlags + @('setup.c', $res, "/Fo$(Join-Path $Obj 'setup.obj')", "/Fe$exe",
-        '/link', '/SUBSYSTEM:CONSOLE',
-        'ole32.lib', 'uuid.lib', 'sapi.lib', 'user32.lib', 'advapi32.lib', 'crypt32.lib', 'urlmon.lib', 'wininet.lib'))
-} finally {
-    Pop-Location
+foreach ($pin in $pins.GetEnumerator()) {
+    $line = "(?m)^$($pin.Key)=$"
+    if ([regex]::Matches($script, $line).Count -ne 1) { throw "wine\install.sh has no one empty line '$($pin.Key)='" }
+    $script = [regex]::Replace($script, $line, "$($pin.Key)=$($pin.Value)")
 }
+$sh = Join-Path $Build 'install.sh'
+[IO.File]::WriteAllText($sh, $script, (New-Object Text.UTF8Encoding $false))
 
 # ---- 4. the zip ----------------------------------------------------------------------------------
 
-# install.sh runs in bash: Windows line ends would break it (.gitattributes keeps it LF).
-if ((Get-Content (Join-Path $Wine 'install.sh') -Raw).Contains("`r")) {
-    throw 'wine\install.sh has Windows line ends (CRLF): bash would fail on it. Check it out again with LF.'
-}
 New-Item -ItemType Directory -Force $Out | Out-Null
 $zip = Join-Path $Out 'QuestToSpeechVoices-Linux.zip'
 Remove-Item $zip -ErrorAction SilentlyContinue
@@ -150,7 +143,7 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 # takes for part of the file's name.
 $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($file in @($exe, (Join-Path $Wine 'install.sh'), (Join-Path $Wine 'README.md'))) {
+    foreach ($file in @($sh, $dll, $cer, (Join-Path $Wine 'README.md'))) {
         $name = 'QuestToSpeechVoices-Linux/' + (Split-Path $file -Leaf)
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file, $name) | Out-Null
     }

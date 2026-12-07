@@ -119,7 +119,8 @@ jobs:
 
       - name: Build the Linux zip (runs the setup under Wine and Proton, with SapiFix)
         run: |
-          # Tied to the setup built above: the .exe downloads this release's setup and runs it only if it is this file.
+          # Tied to the setup built above: the zip's install.sh downloads this release's setup and runs it only if it is
+          # this file (its SHA-256, written into install.sh with sapifix.dll's and sapifix.cer's).
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'test-build' }
           & wine\Build-Wine.ps1 -Out linux -Setup setup\QuestToSpeechVoices-Setup.exe -Tag $tag
           Get-Item linux\QuestToSpeechVoices-Linux.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }

@@ -1,5 +1,0 @@
-// QuestToSpeechVoices-Wine.exe's resources: the voices' setup icon, and sapifix.dll and the
-// certificate it is signed with (built first, into out-wine\build\), which it installs and trusts.
-1 ICON "../installer/art/icon.ico"
-SAPIFIX RCDATA "../out-wine/build/sapifix.dll"
-SAPIFIXCER RCDATA "../out-wine/build/sapifix.cer"
