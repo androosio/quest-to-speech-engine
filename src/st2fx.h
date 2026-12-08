@@ -13,6 +13,8 @@
 //                           150 ms echo (feedback 0.3, mixed 0.3, repeats darker) -> faint bright room (0.6 s, 6 kHz, wet 0.025)
 //   revdemon [rev] [wet]    N'Zoth (owner's pick 'reverse 1.0 + much wetter hall'): reverse reverb alone (rev 1.0) then the demon chain
 //                           with a wetter hall (wet 0.20; the demon's is 0.10)
+//   revbighall [rev]        elementals (2026-12-08, owner's pick 'reverse + big hall + sub octave' on the Dracthyr dragon form's voice):
+//                           reverse reverb alone (rev 1.0) then bighall
 // Trims (gains.txt is measured on the dry voice): loudness of each effect vs dry measured on the Python prototypes (pyloudnorm), relative
 // to the demon effect's engine-measured 3.4 LU (trim 0.676): ghostdemon = demon, bighall 0.24 LU less, ghostlight none, dragon +0.6 LU.
 // Checked with st2say on the voices that use them (3 lines each, vs dry): ghostlight -0.3, bighall -0.4 / -0.1, dragon +0.3, demon on
@@ -413,6 +415,7 @@ inline bool EndsInBang(const std::string& t) {  // the sentence's last mark, pas
 }
 inline Fx Parse(const std::string& kind, double a, double b, double c = 0) { Fx f; f.kind = kind; f.a = a; f.b = b; f.c = c; return f; }
 inline float AspectTrim(const Fx&) { return 1.0f; }  // measured below
+constexpr float kRevBigHallTrim = 0.600f;  // st2say, dragon form voice, 4 lines x 2 takes: +1.3 LU vs dry at bighall's 0.695
 inline std::vector<float> Apply(const Fx& fx, const std::vector<float>& x, double sr) {
   if (fx.kind == "cyborg") return Cyborg(x, sr, fx.a > 0 ? fx.a : 0.75, fx.b > 0 ? fx.b : 110);
   if (fx.kind == "suboct") {  // the low boost makes it ~2.2 LUFS louder than the dry voice (gains.txt is measured dry): trim 2 dB
@@ -427,6 +430,10 @@ inline std::vector<float> Apply(const Fx& fx, const std::vector<float>& x, doubl
     std::vector<double> xd(x.begin(), x.end()); if (xd.empty()) return x;
     auto r = GhostRev(xd, sr, fx.a > 0 ? fx.a : 1.0); std::vector<float> rf(r.size()); for (size_t i = 0; i < r.size(); i++) rf[i] = (float)r[i];
     auto y = Hall(rf, sr, true, true, 1.0, 3000, fx.b > 0 ? fx.b : 0.20); for (auto& v : y) v *= 0.676f; return y; }
+  if (fx.kind == "revbighall") {
+    std::vector<double> xd(x.begin(), x.end()); if (xd.empty()) return x;
+    auto r = GhostRev(xd, sr, fx.a > 0 ? fx.a : 1.0); std::vector<float> rf(r.size()); for (size_t i = 0; i < r.size(); i++) rf[i] = (float)r[i];
+    auto y = Hall(rf, sr, false, true, 1.6, 6000, 0.13); for (auto& v : y) v *= kRevBigHallTrim; return y; }
   if (fx.kind == "bighall") { auto y = Hall(x, sr, false, true, 1.6, 6000, 0.13); for (auto& v : y) v *= 0.695f; return y; }
   // abom trim 1.0: the abomination's pick 'abom 4 0.7 0.6' measured -2.1 LU vs dry at 0.794 (st2say, 3 lines), so ~0 LU at 1.0
   if (fx.kind == "abom") { auto y = Abom(x, sr, fx.a, fx.b > 0 ? fx.b : 0.45, fx.c); return y; }
