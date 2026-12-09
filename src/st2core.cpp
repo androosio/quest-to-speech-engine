@@ -143,14 +143,20 @@ static std::string PhonemizeChunk(const std::string& text) {
 
 // Interjections espeak spells out as letter names ("Hm" -> "aitch-em"): fixed IPA instead, matched on whole words,
 // case-insensitive, first pattern wins. MUST equal styletts2/interj.py TABLE (parity: styletts2/interj_parity.py).
+// One exception since 2026-12-09: Shh. Its trained spelling (\u02c8\u0283\u02d0) comes out as a vowel + sh on the v2 models, alone and inside
+// a sentence ("Shh, quiet." heard as "Azure, quiet" on 5 of 5 voices), so the engine says it as "shush" (\u0283\u02c8\u028c\u0283).
 static const char* InterjIpa(const std::string& w) {
   static const std::vector<std::pair<std::regex, const char*>> table = [] {
     const auto f = std::regex::icase | std::regex::ECMAScript;
+    // ST2_SHH=<hex of UTF-8 IPA> (tests, 2026-12-09): another spelling for Shh without a rebuild (hex: a Windows environment is not UTF-8)
+    static std::string shhTest;
+    if (const char* h = getenv("ST2_SHH"))
+      for (size_t i = 0; h[i] && h[i + 1]; i += 2) shhTest += (char)std::stoi(std::string(h + i, 2), nullptr, 16);
     return std::vector<std::pair<std::regex, const char*>>{
       {std::regex("hmph", f), u8"h\u02c8m\u0329\u02d0f"}, {std::regex("hr+m+", f), u8"h\u02c8\u0279\u0329m"},
       {std::regex("m+h+m+", f), u8"m\u0329h\u02c8m\u0329\u02d0"}, {std::regex("h+m+", f), u8"h\u02c8m\u0329\u02d0"},
       {std::regex("mm+", f), u8"\u02c8m\u0329\u02d0"}, {std::regex("grr+", f), u8"\u0261\u02c8\u0279\u0329\u02d0"},
-      {std::regex("shh+", f), u8"\u02c8\u0283\u02d0"}, {std::regex("pff+t*", f), u8"p\u02c8f\u02d0t"}};
+      {std::regex("shh+", f), !shhTest.empty() ? shhTest.c_str() : u8"\u0283\u02c8\u028c\u0283"}, {std::regex("pff+t*", f), u8"p\u02c8f\u02d0t"}};
   }();
   if (w.size() > 16) return nullptr;
   for (const auto& e : table) if (std::regex_match(w, e.first)) return e.second;
@@ -847,8 +853,10 @@ static double SoundingSeconds(const std::vector<float>& w, size_t* first = nullp
 // (short-line top-up pilot: still nonsense on lone words, PLAN.md 2026-11-29), so a line that is only that is not spoken.
 // Inside a longer sentence (SplitSentences joins them) they are spoken as usual. Real one-word replies (Yes. Aye! Indeed.) are;
 // not a lone Hey! (2026-11-30: weird on every pilot take, same eɪ vowel as Eh?).
+// 2026-12-09 (owner: "'hey' is completely silent"): Hey is spoken again, as an ordinary short word. With the carrier route
+// (SynthesizeInContext, 2026-12-05) "Hey" / "Hey!" / "Hey." came out right 14 of 15 on 5 shipped voices (Whisper).
 static bool BareInterjectionsOnly(const std::string& s) {
-  static const std::regex word("h+m+|m+h*m+|hmph|hr+m+|gr+|sh+|pf+t*|eh+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|ahem|phew|psst|meh|hey",
+  static const std::regex word("h+m+|m+h*m+|hmph|hr+m+|gr+|sh+|pf+t*|eh+|uh+|huh+|oh+|ah+|er+m?|um+|ugh+|heh+|ha+|bah|tsk|aha|ahem|phew|psst|meh",
                                std::regex::icase | std::regex::ECMAScript);
   int words = 0; std::string w;
   auto done = [&]() { if (w.empty()) return true; words++; bool ok = std::regex_match(w, word); w.clear(); return ok; };
@@ -907,18 +915,43 @@ bool Engine::SynthesizeShort(const std::string& sentence, const std::vector<floa
   return best.empty() || onChunk(best.data(), best.size(), 0);
 }
 
-bool Engine::Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
+// 2026-12-09: every sentence ends in punctuation. Without it a short one ("Hi", "I see") had no token to cut at and was said
+// alone instead of with the carrier (engine test page, 5 voices: "Hi" / "Yes" / "Go" wrong 11 of 15, up to 5 s of noise; with a
+// full stop 44 of 45 right), and a long one ended early with a click (owner: "'shhhh! I hear someone' without the ending period,
+// I hear a slight click"; 0.4-0.7 s shorter, last word clipped on 2 of 8): the end cut works on the final punctuation token.
+// So a sentence with none gets a full stop; closing quotes and brackets after the last word are looked past, not counted.
+// ST2_NO_ADD_STOP=1 (tests): the old way.
+static std::string WithEndStop(const std::string& in) {
+  if (getenv("ST2_NO_ADD_STOP")) return in;
+  std::string s = in;
+  while (!s.empty() && std::isspace((unsigned char)s.back())) s.pop_back();
+  size_t e = s.size();
+  auto ends = [&](const char* x) { size_t n = strlen(x); return e >= n && s.compare(e - n, n, x) == 0; };
+  for (;;) {  // look past closers: " ' ) ] } and the curly quotes / guillemet
+    if (e && strchr("\"')]}", s[e - 1])) { e--; continue; }
+    if (ends("\xE2\x80\x9D") || ends("\xE2\x80\x99")) { e -= 3; continue; }
+    if (ends("\xC2\xBB")) { e -= 2; continue; }
+    break;
+  }
+  if (!e || strchr(".!?,;:", s[e - 1]) || ends("\xE2\x80\xA6")) return s;
+  return s + ".";
+}
+
+bool Engine::Synthesize(const std::string& sentenceIn, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
                         std::string* err, const std::string& voice, bool trimLead, bool shortStyle, bool live, double headStart) {
+  const std::string sentence = WithEndStop(sentenceIn);
   // Nothing speakable (e.g. the addon's "." preload ping that makes SAPI load a voice's model early): no audio at all,
   // so the ping doesn't hold up WoW's speech queue (it used to render ~0.9 s of near-silence).
   if (std::none_of(sentence.begin(), sentence.end(), [](char ch) { return std::isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80; }))
     return true;
   int letters = 0;
   for (unsigned char c : sentence) letters += std::isalnum(c) ? 1 : 0;
-  // A lone line of bare interjections is not spoken (BareInterjectionsOnly), except with the short style on an Interj model
-  // for the ones SpokenBare lists. ST2_SPEAK_BARE=1 (tests): speak them all.
-  if (letters < kMinSentenceLetters && BareInterjectionsOnly(sentence) && !getenv("ST2_SPEAK_BARE") &&
-      !(interj_ && shortStyle && SpokenBare(sentence)))
+  // A lone line of bare interjections is not spoken on a model without the Interj marker (BareInterjectionsOnly).
+  // ST2_SPEAK_BARE=1 (tests): speak them all.
+  // 2026-12-09: on an Interj model they are all spoken, through the carrier route below with the style given (the short style
+  // for the ones SpokenBare lists, as before). Heard on the engine test page with the mute off: Eh? Mhm. Psst! Meh. Ahem. sound
+  // good; Shh did not until the table said it as "shush" (InterjIpa).
+  if (letters < kMinSentenceLetters && BareInterjectionsOnly(sentence) && !getenv("ST2_SPEAK_BARE") && !interj_)
     return true;
   // (Not a long line with few ASCII letters, e.g. one in another script: that is no short sentence, and four tries of it take long.)
   // ST2_V2SHORT=1 (2026-12-05 short-sentence check): the v2 (interj) models take short sentences through SynthesizeShort too.
