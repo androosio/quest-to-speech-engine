@@ -36,6 +36,7 @@ understands these codes at the start of the text:
 | `{pre}` | prefetch: synthesise the text's sentences into a cache in the background, return no audio |
 | `{u:N}` | ignored; makes every request unique, because WoW replays an identical request (voice, text, rate) from its own cache, which direct playback leaves silent |
 | `{stop}` | stop the line the engine is playing itself (direct playback) with a short fade; the addon sends it silently |
+| `{fx:<effect> [a] [b] [c]}` | this line's post-effect in place of the speaker's own (`fx.txt`), with `fx.txt`'s names and amounts, e.g. `{fx:ghost 0.5}`; `{fx:none}` reads it dry. Since 1.4.0: an older engine reads the code as words |
 
 A short sentence (under 8 letters) on a v2 model is said with a carrier sentence after it and cut at its own end with the model's
 per-token durations (2026-12-05: alone, "Sit, sit." came out "Z said"; 27 voices x 22 short sentences, Whisper: 88% -> 96% right).
