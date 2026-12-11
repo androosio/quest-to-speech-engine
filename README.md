@@ -57,8 +57,9 @@ converter has no anti-alias filter.
 Engine log: `%LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log` (load time, memory, time to first speech per line).
 
 A voice's style folder (`styles\<voice>\`) also holds `model.txt` (its accent-group model in `models\`), `espeak.txt`
-(its espeak accent), `gains.txt` (each speaker's loudness gain), and optionally `lively.txt` and `fx.txt` ("<speaker>
-<effect> [a] [b]" per line, a post-effect such as the demon voice). A `<model>.interj` beside a model marks it as trained
+(its espeak accent), `gains.txt` (each speaker's loudness gain), and optionally `lively.txt`, `fx.txt` ("<speaker>
+<effect> [a] [b]" per line, a post-effect such as the demon voice) and `speed.txt` ("<speaker> <factor>" per line, 0.5-2.0:
+the voice's own reading speed, multiplied into the speech rate's; it changes the model's durations, not a time stretch). A `<model>.interj` beside a model marks it as trained
 with the interjection table (short lines such as "Ah," get fixed IPA).
 
 ## Building
@@ -152,7 +153,7 @@ the default until v1.0.0, where the old Spoken Players voicepack has that folder
 install asks for the folder (silent: `/DIR="D:\folder"`), a later setup installs where the last one did without asking
 (to move the voices: uninstall, then install), and install.ps1 uses that folder too. It installs the release
 package, each voice's small files (style `.bin` files, `model.txt`, `espeak.txt`, `gains.txt`, and `fx.txt` /
-`lively.txt` where a voice has them; each model's `.interj` marker), and the accent-group models, which it
+`lively.txt` / `speed.txt` where a voice has them; each model's `.interj` marker), and the accent-group models, which it
 downloads from Hugging Face (each checked by SHA-256, from the commit the setup was built at; every URL is listed on the
 Ready page) or takes from a `voices\` folder beside it. Then it does what `install.ps1 -Register` does, in its own code, with no
 PowerShell (so it also runs under Wine): trust `engine.cer` (crypt32; see Signing), register the engine and one voice per

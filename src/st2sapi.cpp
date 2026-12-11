@@ -26,6 +26,9 @@
 //              much of the speaker's lively style (<speaker>_lively.bin: animated lines read in its own voice) is mixed into its calm
 //              style, before the shout blend (DWORD, default 50; no lively file = calm as is). lively.txt in the style folder
 //              (optional): "<speaker> <0-100>" per line overrides it for that voice
+//   speed.txt  (style folder, optional; 2026-12-11, owner: the dracthyr voices are slow, 'x1.25 is much better'): "<speaker> <factor>"
+//              per line, the voice's own reading speed (0.5-2.0) multiplied into the rate's speed (the model's own durations, not a
+//              time stretch); the result stays within the rate's 0.5-2.5
 //   MaxModels  models kept loaded at once, least recently used unloaded first (DWORD; 0 = unlimited; absent or 0xFFFFFFFF =
 //              auto: a tenth of the PC's RAM / the model's estimated loaded size (max(200 MB, 1.25 x file size): c5 models
 //              are ~195 MB in WoW), at least 2 — as Spoken Players sizes its cache; 16 GB -> 8, 96 GB -> 48). A hard cap:
@@ -407,7 +410,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     std::string data = TokenString(tok, L"DataDir", dir), model = TokenString(tok, L"ModelPath", dir + "\\model.onnx");
     styleDir_ = TokenString(tok, L"StyleDir", dir + "\\styles");
     voice_ = TokenString(tok, L"EspeakVoice", "en-us");
-    LoadGains(); LoadFx(); LoadLively();
+    LoadGains(); LoadFx(); LoadLively(); LoadSpeed();
     streaming_ = TokenDword(tok, L"Streaming", 1) != 0;  // 2026-12-01: default on: a model streams when its .front/.gen pair is installed
     direct_ = TokenDword(tok, L"DirectPlayback", 1) != 0;  // default ON (owner 2026-12-01); 0 = through SAPI/WoW
     shoutBlend_ = std::min<DWORD>(100, TokenDword(tok, L"ShoutBlend", 0)) / 100.f;
@@ -509,7 +512,9 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       std::string text = f == codeFrag ? codeText : Utf8(f->pTextStart, f->ulTextLen);
       for (auto& s : st2::SplitSentences(text)) { Piece p; p.text = s; p.speed = speed; p.volume = volume; pieces.push_back(p); }
     }
-    for (auto& p : pieces) p.speaker = speaker;
+    // 2026-12-11 the voice's own reading speed (speed.txt) on top of the rate's.
+    const float voiceSpeed = SpeedFor(speaker);
+    for (auto& p : pieces) { p.speaker = speaker; p.speed = std::max(0.5f, std::min(2.5f, p.speed * voiceSpeed)); }
     std::vector<float> calm, shout, shortSt, lively; std::string err;
     if (!LoadSpeakerStyles(speaker, &calm, &shout, &shortSt, &lively, &err)) { Log("Speak: " + err); return E_FAIL; }
     // 2026-12-05 lively blend: the speaker's lively style mixed into its calm one (LivelyBlend, lively.txt per voice).
@@ -807,6 +812,20 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     fclose(f);
     Log(Fmt("lively: %zu voice overrides in %s\\lively.txt", lively_.size(), styleDir_.c_str()));
   }
+  // speed.txt in the style folder (2026-12-11): "<speaker> <factor>" per line ('#' starts a comment), the voice's own reading speed.
+  void LoadSpeed() {
+    speed_.clear();
+    FILE* f = nullptr;
+    if (fopen_s(&f, (styleDir_ + "\\speed.txt").c_str(), "r") != 0 || !f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+      int sp; double k = 1;
+      if (line[0] != '#' && sscanf_s(line, "%d %lf", &sp, &k) == 2 && sp >= 0 && k > 0) speed_[sp] = (float)std::max(0.5, std::min(2.0, k));
+    }
+    fclose(f);
+    Log(Fmt("speed: %zu voices in %s\\speed.txt", speed_.size(), styleDir_.c_str()));
+  }
+  float SpeedFor(int speaker) const { auto it = speed_.find(speaker); return it == speed_.end() ? 1.f : it->second; }
   float LivelyFor(int speaker) const { auto it = lively_.find(speaker); return it == lively_.end() ? livelyBlend_ : it->second; }
   st2fx::Fx FxFor(int speaker) const { auto it = fx_.find(speaker); return it == fx_.end() ? st2fx::Fx{} : it->second; }
   float GainFor(int speaker) const { auto it = gains_.find(speaker); return it == gains_.end() ? 1.f : it->second; }
@@ -829,6 +848,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
   std::map<int, float> gains_;  // speaker -> linear gain (gains.txt)
   std::map<int, st2fx::Fx> fx_;  // speaker -> post-effect (fx.txt)
   std::map<int, float> lively_;  // speaker -> its own LivelyBlend (lively.txt)
+  std::map<int, float> speed_;  // speaker -> its own reading speed (speed.txt)
   int threads_ = 0;
   bool streaming_ = false;
   bool direct_ = false;  // token DirectPlayback
