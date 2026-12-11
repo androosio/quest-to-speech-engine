@@ -42,6 +42,8 @@
 // the background into a cache and return at once with no audio. WoW renders a whole utterance before it plays any of
 // it, so a line's later pieces are only quick if their audio is already cached when WoW asks for them.
 // {nocomp} (2026-12-03): no compressor on this line (the addon's "Compress voices" setting off); the soft limiter stays.
+// {fx:<effect> [a] [b] [c]} (2026-12-10): this line's post-effect in place of the speaker's own (fx.txt), with fx.txt's names and
+// amounts ("{fx:ghost 0.5}"); {fx:none} reads it dry. The addon gives one NPC an effect (a spirit) without a voice of its own.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <sapi.h>
@@ -227,7 +229,7 @@ static st2fx::Fx PieceFx(st2fx::Fx fx, const std::string& text) { fx.shout = st2
 // counts (the addon always sends them there: Queue.lua): a "{stop}" or "{pre}" further in is text like any other, so a
 // line that merely contains one (a chat message read by the client's own text to speech) cannot cut the playback, mute
 // itself or queue prefetch work.
-struct Codes { int speaker = 0; bool any = false, stop = false, prefetch = false, trim = false, noComp = false; };
+struct Codes { int speaker = 0; bool any = false, stop = false, prefetch = false, trim = false, noComp = false, hasFx = false; st2fx::Fx fx; };
 static Codes TakeCodes(std::string& text) {
   Codes c; size_t i = 0;
   auto lit = [&](const char* s) { size_t n = strlen(s); if (text.compare(i, n, s) != 0) return false; i += n; return true; };
@@ -239,6 +241,30 @@ static Codes TakeCodes(std::string& text) {
     if (v) *v = (int)std::min<long long>(1000000, strtoll(text.c_str() + j, nullptr, 10));
     i = d + 1; return true;
   };
+  // "{fx:" effect name (lower-case letters), up to three amounts (digits, '.', '-'), separated by spaces, '}'; at most 64 characters
+  auto fx = [&](st2fx::Fx* out) {
+    static const char kFx[] = "{fx:"; const size_t n = sizeof kFx - 1;
+    if (text.compare(i, n, kFx) != 0) return false;
+    const size_t e = text.find('}', i + n);
+    if (e == std::string::npos || e - i > 64) return false;
+    std::vector<std::string> parts; std::string cur;
+    for (size_t j = i + n; j < e; j++) {
+      const char ch = text[j];
+      if (ch == ' ') { if (!cur.empty()) parts.push_back(cur); cur.clear(); continue; }
+      if (!(std::islower((unsigned char)ch) || std::isdigit((unsigned char)ch) || ch == '.' || ch == '-')) return false;
+      cur += ch;
+    }
+    if (!cur.empty()) parts.push_back(cur);
+    if (parts.empty() || parts.size() > 4) return false;
+    for (char ch : parts[0]) if (!std::islower((unsigned char)ch)) return false;
+    double v[3] = {0, 0, 0};
+    for (size_t k = 1; k < parts.size(); k++) {
+      char* end = nullptr; v[k - 1] = strtod(parts[k].c_str(), &end);
+      if (!end || *end || !std::isfinite(v[k - 1])) return false;
+    }
+    *out = parts[0] == "none" ? st2fx::Fx{} : st2fx::Parse(parts[0], v[0], v[1], v[2]);
+    i = e + 1; return true;
+  };
   for (;;) {
     size_t at = i;
     while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
@@ -248,6 +274,7 @@ static Codes TakeCodes(std::string& text) {
     if (lit("{pre}")) { c.prefetch = c.any = true; continue; }
     if (lit("{trim}")) { c.trim = c.any = true; continue; }
     if (lit("{nocomp}")) { c.noComp = c.any = true; continue; }
+    if (fx(&c.fx)) { c.hasFx = c.any = true; continue; }
     i = at; break;
   }
   text.erase(0, i);
@@ -491,7 +518,7 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
     // The speaker's loudness gain (gains.txt) rides on each piece's volume: cached audio is stored without it.
     const float gain = GainFor(speaker);
     for (auto& p : pieces) p.volume *= gain;
-    const st2fx::Fx fx = FxFor(speaker);  // 2026-12-03 per-voice post-effect (fx.txt)
+    const st2fx::Fx fx = codes.hasFx ? codes.fx : FxFor(speaker);  // 2026-12-03 per-voice post-effect (fx.txt); 2026-12-10 or the line's {fx:}
 
     // 2026-11-30: a lone short sentence on a short-line-trained model gets the speaker's short style (<N>_short.bin).
     auto useShort = [&](const Piece& p) { return !shortSt.empty() && engine->Interj() && st2::LoneShort(p.text); };
