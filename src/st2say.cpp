@@ -170,6 +170,18 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  // st2say --to-ort <model.onnx>...: writes <model>.ort beside each (the engine then loads it without a cache; SaveOrtModel).
+  if (argc >= 3 && !strcmp(argv[1], "--to-ort")) {
+    std::string exe = argv[0], exeDir = exe.find_last_of("\\/") == std::string::npos ? "." : exe.substr(0, exe.find_last_of("\\/"));
+    if (!st2::InitRuntime(exeDir, &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    for (int i = 2; i < argc; i++) {
+      std::string in = argv[i], out = in.size() > 5 && in.compare(in.size() - 5, 5, ".onnx") == 0 ? in.substr(0, in.size() - 5) + ".ort" : in + ".ort";
+      auto t = std::chrono::steady_clock::now();
+      if (!st2::SaveOrtModel(in, out, &err)) { fprintf(stderr, "%s: %s\n", in.c_str(), err.c_str()); return 1; }
+      printf("%s  %.1fs\n", out.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+    }
+    return 0;
+  }
   if (argc < 6) { fprintf(stderr, "usage: st2say <espeak_dir> <model.onnx> <style.bin> <out.wav> \"text\" [threads] [espeak_voice]\n"); return 2; }
   int threads = argc > 6 ? atoi(argv[6]) : 4;
   if (!st2::InitEspeak(argv[1], &err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
