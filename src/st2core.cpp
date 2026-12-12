@@ -424,6 +424,17 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
     so.EnableProfiling(prof);
 #endif
   }
+  // A model shipped in onnxruntime's own format: <model>.ort beside <model>.onnx, saved at the portable "basic" level
+  // (styletts2/speed/runtime/to_ort.py). Read in place like the cache below, but with optimisation ON so the rest is done
+  // at load (~0.04 s for the front): no per-machine cache file and no slow first load (Deck in WoW: 5.25 s -> ~0.6 s).
+  std::string ort = path.size() > 5 && path.compare(path.size() - 5, 5, ".onnx") == 0 ? path.substr(0, path.size() - 5) + ".ort" : "";
+  if (!ort.empty() && FileExists(ort)) {
+    std::ifstream f = OpenIn(ort, std::ios::binary | std::ios::ate);
+    bytes->resize((size_t)f.tellg()); f.seekg(0); f.read(bytes->data(), (std::streamsize)bytes->size());
+    so.AddConfigEntry("session.use_ort_model_bytes_directly", "1");
+    so.AddConfigEntry("session.use_ort_model_bytes_for_initializers", "1");
+    return std::make_unique<Ort::Session>(env, bytes->data(), bytes->size(), so);
+  }
   std::string cache = OptimizedCachePath(path);
   if (!cache.empty()) DeleteOldCaches(cache);  // on every load, not only when a new cache is written: old ones are there already
   if (!cache.empty() && FileExists(cache)) {
@@ -484,7 +495,8 @@ bool Engine::Load(const std::string& modelPath, int threads, std::string* err, s
     if (streaming_) {
       auto t0 = T(); impl_->front = OpenSession(env, fp, &impl_->frontBytes); double tf = S(t0);
       t0 = T(); impl_->gen = OpenSession(env, gp, &impl_->genBytes); double tg = S(t0);
-      snprintf(tm, sizeof tm, ": front %.2fs, generator %.2fs", tf, tg);
+      snprintf(tm, sizeof tm, ": front %.2fs%s, generator %.2fs%s", tf, FileExists(WithSuffix(fp, ".ort")) ? " (.ort)" : "",
+               tg, FileExists(WithSuffix(gp, ".ort")) ? " (.ort)" : "");
       first = impl_->front.get();
     } else {
       impl_->whole = OpenSession(env, modelPath, &impl_->wholeBytes);
