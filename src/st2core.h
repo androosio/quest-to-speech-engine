@@ -69,7 +69,7 @@ class Engine {
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
                   std::string* err, const std::string& voice = "en-us", bool trimLead = false, bool shortStyle = false, bool live = true,
                   double headStart = 0);
-  // Whole sentence into *pcm (warm-up, tests): nobody hears it as it is made, so a streaming model makes it in one chunk.
+  // Whole sentence into *pcm (tests): nobody hears it as it is made, so a streaming model makes it in one chunk.
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
                   std::vector<float>* pcm, std::string* err, const std::string& voice = "en-us", bool shortStyle = false);
   bool Streaming() const { return streaming_; }

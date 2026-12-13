@@ -747,7 +747,7 @@ struct ChunkPlanner {
 }  // namespace
 
 // Streaming, as styletts2/speed/stream/stream.py (the reference implementation it was checked against).
-// live: someone hears the chunks as they come. Else (a warm-up, an effect voice, a short sentence's tries) the sentence is one
+// live: someone hears the chunks as they come. Else (an effect voice, a short sentence's tries) the sentence is one
 // chunk: no overlap to compute twice. headStart: seconds from this call before which playback can't start anyway (a prefetched
 // sentence: the one before it is still playing): the plan may use that time, down to one chunk when the whole sentence fits in it.
 bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart,
@@ -855,7 +855,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
     auto out = impl_->gen->Run(W > 2 * kMaxChunk ? ShrinkingRunOptions() : Ort::RunOptions{nullptr}, gin, in.data(), in.size(), &gout, 1);
     const double chunkSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (k == 0) rate = chunkSec / (W + kFixedFrames);
-    if (genRan_) LearnSpeed(chunkSec / (W + kFixedFrames));  // not a model's first run: that one is slow (see the warm-up)
+    if (genRan_) LearnSpeed(chunkSec / (W + kFixedFrames));  // not a model's first run: that one can be slower
     if (trace) fprintf(stderr, "chunk %zu: frames %lld window %lld made in %.3fs\n", k, (long long)(e - s), (long long)W, chunkSec);
     const float* w = out[0].GetTensorData<float>();
     size_t wn = out[0].GetTensorTypeAndShapeInfo().GetElementCount();
@@ -1225,12 +1225,9 @@ std::shared_ptr<Engine> GetSharedEngine(const std::string& modelPath, int thread
     try {
       e = std::shared_ptr<Engine>(new Engine, [modelPath, id](Engine* p) { DestroyEngine(modelPath, id, p); });
       ok = e->Load(modelPath, threads, err, note, allowStreaming);
-      if (ok) {
-        std::vector<float> warm, style(kStyleDim, 0.f); std::string werr;
-        auto t0 = Clock::now();
-        e->Synthesize("Hello there.", style, 1.0f, &warm, &werr);  // first run is ~1 s slower: pay it at load, not on a quest line (8+ letters since 2026-12-05: "Hi." would take the short-sentence carrier route)
-        if (note) { char b[48]; snprintf(b, sizeof b, ", warm-up %.2fs", Since(t0, Clock::now())); *note += b; }
-      }
+      // 2026-12-13: no warm-up sentence after the load any more. It paid a model's slow first run (~1 s once) at load; that
+      // cost is gone now (not pinned down why; the .ort loading era): without it a voice is ready ~0.4 s sooner on the Deck
+      // (0.1 s on a PC) and its first line starts ~0.04 s later on average (st2host through Proton, 3 models x 2 rounds).
     } catch (const std::exception& ex) {
       *err = std::string("model load: ") + ex.what();
       ok = false;
