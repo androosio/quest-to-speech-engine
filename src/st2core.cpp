@@ -374,7 +374,8 @@ static std::string OptimizedCachePath(const std::string& model) {
 // <model file>.<digits>.ort in the folder but `cache` itself. One still being read by another process stays (the
 // delete fails) and goes the next time. Two different copies of a same-named model (a dev build beside an install)
 // replace each other's cache: each then optimises again when it loads (~1 s).
-static void DeleteOldCaches(const std::string& cache) {
+// keep false (2026-12-13): `cache` goes too (the model now loads from its .ort: none of its caches is needed).
+static void DeleteOldCaches(const std::string& cache, bool keep = true) {
 #ifdef _WIN32
   size_t slash = cache.find_last_of('\\'), keyDot = cache.rfind('.', cache.size() - 5);  // the '.' before <key>.ort
   if (slash == std::string::npos || keyDot == std::string::npos || keyDot < slash) return;
@@ -387,11 +388,11 @@ static void DeleteOldCaches(const std::string& cache) {
     if (name.size() <= stem.size() + 4 || _strnicmp(name.c_str(), stem.c_str(), stem.size()) != 0) continue;
     const std::string key = name.substr(stem.size(), name.size() - stem.size() - 4);
     if (key.find_first_not_of("0123456789") != std::string::npos) continue;  // "x.onnx." must not take "x.onnx.old.1.ort"
-    if (_stricmp((dir + name).c_str(), cache.c_str()) != 0) DeleteFileW(Wide(dir + name).c_str());
+    if (!keep || _stricmp((dir + name).c_str(), cache.c_str()) != 0) DeleteFileW(Wide(dir + name).c_str());
   } while (FindNextFileW(h, &fd));
   FindClose(h);
 #else
-  (void)cache;
+  (void)cache; (void)keep;
 #endif
 }
 
@@ -450,6 +451,9 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
       so.AddConfigEntry("session.use_ort_model_bytes_for_initializers", "1");
       auto s = std::make_unique<Ort::Session>(env, bytes->data(), bytes->size(), so);
       *how = " (.ort)";
+      // Caches of this model from engines before 1.4.0 (~150 MB each, per Windows user): unused while the .ort opens.
+      std::string cache = OptimizedCachePath(path);
+      if (!cache.empty()) DeleteOldCaches(cache, false);
       return s;
     } catch (const std::exception& e) {
       bytes->clear(); bytes->shrink_to_fit();

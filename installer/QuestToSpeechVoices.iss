@@ -970,6 +970,7 @@ begin
         DeleteOrtCaches(Unlisted[I]);
         DeleteFile(InstalledPath(Unlisted[I]));
         DeleteFile(InstalledPath(ChangeFileExt(Unlisted[I], '.interj')));  { its marker, if any }
+        DeleteFile(InstalledPath(ChangeFileExt(Unlisted[I], '.ort')));     { and its .ort }
       end else
         DelTree(InstalledPath(Unlisted[I]), True, True, True);
     end;
@@ -977,6 +978,8 @@ begin
   for I := 0 to GetArrayLength(VoiceFiles) - 1 do
     if Pending[I] then begin
       DeleteOrtCaches(VoiceFiles[I].Dest);
+      if CompareText(ExtractFileExt(VoiceFiles[I].Dest), '.onnx') = 0 then
+        DeleteFile(InstalledPath(ChangeFileExt(VoiceFiles[I].Dest, '.ort')));  { made from the old model: PrepareOrtModels makes it anew }
       if not MoveInto(StagePath(I), InstalledPath(VoiceFiles[I].Dest)) then
         RaiseException('Could not install ' + InstalledPath(VoiceFiles[I].Dest));
       VoiceFiles[I].Installed := VoiceFiles[I].Hash;
@@ -984,6 +987,82 @@ begin
       SaveManifest;
     end;
   DelTree(AppPath + '\downloads', True, True, True);
+end;
+
+{ 2026-12-13 (engine 1.4.0): every cache file the engine made before (%LOCALAPPDATA%\StyleTTS2 Voices\<model>.onnx.<key>.ort,
+  ~150 MB a model, in the profile of whoever runs the setup): the models now load from their own .ort files
+  (PrepareOrtModels). The engine also deletes a model's caches, in the player's own profile, when it loads its .ort. }
+procedure DeleteAllOrtCaches;
+var
+  Dir: String;
+  Found: TFindRec;
+begin
+  Dir := ExpandConstant('{localappdata}\StyleTTS2 Voices\');
+  if FindFirst(Dir + '*.onnx.*.ort', Found) then
+    try
+      repeat
+        if DeleteFile(Dir + Found.Name) then Log('Removed the old engine cache ' + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+end;
+
+{ 2026-12-13 (engine 1.4.0): every model also in onnxruntime's own format, models\<model>.ort beside models\<model>.onnx,
+  made here by the engine just installed (rundll32 st2sapi.dll,ConvertModel; ~0.7 s a front model on a PC). The engine
+  loads it with no per-user cache and no slow first load (Steam Deck in WoW: a voice ready in ~1.3 s, was ~6 s the first
+  time). An .ort only fits the engine and onnxruntime that wrote it: models\ort-stamp.txt holds both DLLs' SHA-256, and
+  when either changes every .ort is made again. A model whose .ort cannot be made loads from its .onnx as before 1.4.0
+  (logged here and in the engine log); the next setup run tries it again. }
+procedure PrepareOrtModels;
+var
+  Dir, Stamp, Ort: String;
+  Old: AnsiString;
+  Names: TStringList;
+  Found: TFindRec;
+  I, Code: Integer;
+  Remake: Boolean;
+begin
+  Dir := AppPath + '\models\';
+  Stamp := GetSHA256OfFile(AppPath + '\st2sapi.dll') + ' ' + GetSHA256OfFile(AppPath + '\st2_onnxruntime.dll');
+  Remake := not LoadStringFromFile(Dir + 'ort-stamp.txt', Old) or (Trim(String(Old)) <> Stamp);
+  { Left over: an engine change's .ort files, a stopped conversion's .tmp, an .ort whose model is gone. }
+  if FindFirst(Dir + '*.ort*', Found) then
+    try
+      repeat
+        Ort := Found.Name;
+        if Remake or (CompareText(ExtractFileExt(Ort), '.ort') <> 0) or not FileExists(Dir + ChangeFileExt(Ort, '.onnx')) then
+          DeleteFile(Dir + Ort);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+  Names := TStringList.Create;
+  try
+    if FindFirst(Dir + '*.onnx', Found) then
+      try
+        repeat
+          if not FileExists(Dir + ChangeFileExt(Found.Name, '.ort')) then Names.Add(Found.Name);
+        until not FindNext(Found);
+      finally
+        FindClose(Found);
+      end;
+    for I := 0 to Names.Count - 1 do begin
+      WizardForm.StatusLabel.Caption := 'Preparing the voice models for quick loading (' + IntToStr(I + 1) + ' of ' +
+        IntToStr(Names.Count) + ')...';
+      WizardForm.FilenameLabel.Caption := Names[I];
+      Ort := ChangeFileExt(Names[I], '.ort');
+      if Exec(ExpandConstant('{sys}\rundll32.exe'), '"' + AppPath + '\st2sapi.dll",ConvertModel "' + Dir + Names[I] + '"',
+              AppPath, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and FileExists(Dir + Ort) then
+        Log('Made models\' + Ort)
+      else
+        Log('Could not make models\' + Ort + ' (exit code ' + IntToStr(Code) + '): the engine loads ' + Names[I] + ' instead');
+    end;
+    WizardForm.FilenameLabel.Caption := '';
+    SaveStringToFile(Dir + 'ort-stamp.txt', Stamp, False);
+  finally
+    Names.Free;
+  end;
 end;
 
 { Certificates, with Windows' crypt32 (Wine has it too; certutil is a stub there). Handles are pointers: this setup
@@ -1265,6 +1344,8 @@ begin
         VoiceFiles[I].InstalledSize := VoiceFiles[I].Size;
       end;
     SaveManifest;
+    PrepareOrtModels;
+    DeleteAllOrtCaches;
     RegisterVoices;
   end;
 end;

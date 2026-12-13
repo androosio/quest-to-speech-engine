@@ -250,6 +250,20 @@ Write-Host "signed with a certificate made on this PC; its private key is delete
 }
 
 $dll = Join-Path $App 'st2sapi.dll'
+# 2026-12-13 (engine 1.4.0): each model also as models\<model>.ort, made by the engine just copied (as the setup's
+# PrepareOrtModels does): it loads with no per-user cache and no slow first load. Made anew on every copy (an .ort only
+# fits the engine and onnxruntime that wrote it); a model that fails loads from its .onnx. Then this user's old engine
+# caches (%LOCALAPPDATA%\StyleTTS2 Voices\<model>.onnx.<key>.ort) go: nothing uses them now.
+if (-not $Register) {
+    $models = Join-Path $App 'models'
+    Get-ChildItem $models -File -Filter '*.ort*' -ErrorAction SilentlyContinue | Remove-Item -Force
+    foreach ($m in Get-ChildItem $models -File -Filter '*.onnx' -ErrorAction SilentlyContinue) {
+        $p = Start-Process -FilePath "$env:WINDIR\System32\rundll32.exe" -ArgumentList "`"$dll`",ConvertModel `"$($m.FullName)`"" -Wait -PassThru -WindowStyle Hidden
+        Write-Host $(if ($p.ExitCode -eq 0) { "made models\$($m.BaseName).ort" } else { "could not make models\$($m.BaseName).ort (see the engine log): $($m.Name) is used" })
+    }
+    Get-ChildItem (Join-Path $env:LOCALAPPDATA 'StyleTTS2 Voices') -File -Filter '*.onnx.*.ort' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 New-Item -Path "$ClsKey\InprocServer32" -Force | Out-Null
 Set-ItemProperty $ClsKey '(default)' 'StyleTTS2 SAPI engine'
 Set-ItemProperty "$ClsKey\InprocServer32" '(default)' $dll
