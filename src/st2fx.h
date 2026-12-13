@@ -415,12 +415,16 @@ inline bool EndsInBang(const std::string& t) {  // the sentence's last mark, pas
 }
 inline Fx Parse(const std::string& kind, double a, double b, double c = 0) { Fx f; f.kind = kind; f.a = a; f.b = b; f.c = c; return f; }
 inline float AspectTrim(const Fx&) { return 1.0f; }  // measured below
+constexpr float kCyborgTrim = 1.479f;  // +3.4 dB: the peaks it lifts past the dry voice's go to the engine's soft limiter
+constexpr float kGhostTrim = 1.413f;   // +3 dB (owner, 2026-12-13, from +0 / +2 / +3 / +4 dB clips through the real engine)
 constexpr float kRevBigHallTrim = 0.600f;  // st2say, dragon form voice, 4 lines x 2 takes: +1.3 LU vs dry at bighall's 0.695
 inline std::vector<float> Apply(const Fx& fx, const std::vector<float>& x, double sr) {
-  if (fx.kind == "cyborg") return Cyborg(x, sr, fx.a > 0 ? fx.a : 0.75, fx.b > 0 ? fx.b : 110);
+  if (fx.kind == "cyborg") {  // 2026-12-13 (owner: mechagnomes 'noticeably quieter'): -3.4 LU vs dry (st2say, mechagnome m9, 3 lines x 3 takes)
+    auto y = Cyborg(x, sr, fx.a > 0 ? fx.a : 0.75, fx.b > 0 ? fx.b : 110); for (auto& v : y) v *= kCyborgTrim; return y; }
   if (fx.kind == "suboct") {  // the low boost makes it ~2.2 LUFS louder than the dry voice (gains.txt is measured dry): trim 2 dB
     auto y = SubOctave(x, sr); for (auto& v : y) v *= 0.794f; return y; }
-  if (fx.kind == "ghost") return Ghost(x, sr, fx.a > 0 ? fx.a : 0.5);
+  if (fx.kind == "ghost") {  // 2026-12-13: level by meter ~0 LU vs dry, but the wash makes it sound quieter: owner picked +3 dB by ear
+    auto y = Ghost(x, sr, fx.a > 0 ? fx.a : 0.5); for (auto& v : y) v *= kGhostTrim; return y; }
   if (fx.kind == "demon") {  // owner's pick for dreadlord + fel brute: dark + sub octave + dark hall; ~3.4 LU louder than dry (gains are dry): trim
     auto y = Hall(x, sr, true, true, 1.0, 3000, 0.10); for (auto& v : y) v *= 0.676f; return y; }
   if (fx.kind == "ghostlight") return Hall(Ghost(x, sr, fx.a > 0 ? fx.a : 0.15), sr, false, false, 0.6, 4000, 0.04);
