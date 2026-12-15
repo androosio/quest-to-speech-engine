@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Builds what WoW players on Linux need: QuestToSpeechVoices-Linux.zip, holding install.sh, sapifix.dll (signed),
-    sapifix.cer and README.md. By default into out-wine\. Ported from the Spoken Players voicepack's
+    sapifix.cer (not with -Certum) and README.md. By default into out-wine\. Ported from the Spoken Players voicepack's
     wine\Build-Wine.ps1 (GPL-3.0).
 
 .DESCRIPTION
@@ -14,7 +14,8 @@
          signature it does not trust): a self-signed certificate for code signing only, made for this
          build, its private key deleted straight after. Unlike the engine's, it is never trusted on
          this PC: SapiFix is for Wine prefixes only, where install.sh trusts it. Its public part is
-         sapifix.cer.
+         sapifix.cer. With -Certum (releases): signed with the project's Certum certificate instead
+         (tools\Sign-Certum.ps1), whose root Wine takes from Linux's own; there is no sapifix.cer.
       3. Writes the zip's install.sh: the repository's, with the SHA-256 of sapifix.dll and sapifix.cer
          (and with -Setup -Tag, the setup's address and SHA-256) filled in.
       4. Zips install.sh, sapifix.dll, sapifix.cer and README.md into one folder, QuestToSpeechVoices-Linux.
@@ -31,7 +32,7 @@
     powershell -ExecutionPolicy Bypass -File wine\Build-Wine.ps1
     powershell -ExecutionPolicy Bypass -File wine\Build-Wine.ps1 -Out C:\temp\try
 #>
-param([string]$Out, [string]$Setup, [string]$Tag)
+param([string]$Out, [string]$Setup, [string]$Tag, [switch]$Certum)
 
 $ErrorActionPreference = 'Stop'
 $Wine = $PSScriptRoot
@@ -85,8 +86,12 @@ try {
     Pop-Location
 }
 
-# ---- 2. signed, with a certificate for this build only -------------------------------------------
+# ---- 2. signed, with Certum's certificate or one for this build only -----------------------------
 
+Remove-Item $cer -ErrorAction SilentlyContinue  # an earlier build's
+if ($Certum) {
+    & (Join-Path $Root 'tools\Sign-Certum.ps1') $dll
+} else {
 # One left by a build that stopped half way: its key goes too.
 Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $Subject } |
     ForEach-Object { Remove-Item $_.PSPath -DeleteKey }
@@ -103,6 +108,7 @@ try {
 $signer = (Get-AuthenticodeSignature -FilePath $dll).SignerCertificate
 if (-not $signer -or $signer.Thumbprint -ne $cert.Thumbprint) { throw "sapifix.dll did not get signed" }
 Write-Host "sapifix.dll signed: $($cert.Thumbprint) (private key deleted)"
+}
 
 # ---- 3. the zip's install.sh: what it installs, pinned by SHA-256 --------------------------------
 
@@ -112,9 +118,10 @@ if ($script.Contains("`r")) {
     throw 'wine\install.sh has Windows line ends (CRLF): bash would fail on it. Check it out again with LF.'
 }
 $pins = [ordered]@{
-    sapifix_sha256    = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLower()
-    sapifixcer_sha256 = (Get-FileHash -LiteralPath $cer -Algorithm SHA256).Hash.ToLower()
+    sapifix_sha256 = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLower()
 }
+# Left empty with -Certum: install.sh then expects no sapifix.cer.
+if (-not $Certum) { $pins.sapifixcer_sha256 = (Get-FileHash -LiteralPath $cer -Algorithm SHA256).Hash.ToLower() }
 # The setup it downloads: that release's file, by its SHA-256.
 if ($Setup -or $Tag) {
     if (-not $Setup -or -not $Tag) { throw '-Setup and -Tag go together' }
@@ -143,7 +150,9 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 # takes for part of the file's name.
 $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($file in @($sh, $dll, $cer, (Join-Path $Wine 'README.md'))) {
+    $parts = @($sh, $dll, (Join-Path $Wine 'README.md'))
+    if (-not $Certum) { $parts += $cer }
+    foreach ($file in $parts) {
         $name = 'QuestToSpeechVoices-Linux/' + (Split-Path $file -Leaf)
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file, $name) | Out-Null
     }

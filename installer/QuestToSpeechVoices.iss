@@ -54,6 +54,11 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 ; The models it downloads (InstallModels, not [Files] entries, so not counted otherwise).
 ExtraDiskSpaceRequired={#DownloadBytes}
+#ifdef SignCertum
+; tools\Build-Installer.ps1 -Certum passes the command (tools\Sign-Certum.ps1).
+SignTool=certum
+SignedUninstaller=yes
+#endif
 
 [Messages]
 SetupAppTitle={#AppName}
@@ -1167,9 +1172,10 @@ begin
   CertCloseStore(Store, 0);
 end;
 
-{ WoW only loads signed voice engines: the PC trusts this release's certificate, engine.cer (Trusted Root and Trusted
-  Publishers). It was made for this build only and its private key deleted in the build (tools\Sign-Release.ps1), so
-  nothing else can ever be signed with it. }
+{ WoW only loads signed voice engines. A release's is signed with a Certum certificate, which Windows trusts as it is,
+  and has no engine.cer. A test build (and every release up to v1.3.1) has one: the PC trusts that certificate (Trusted
+  Root and Trusted Publishers). It was made for that build only and its private key deleted in the build
+  (tools\Sign-Release.ps1), so nothing else can ever be signed with it. }
 function TrustEngineCertificate: Boolean;
 var
   Cert: Cardinal;
@@ -1276,7 +1282,7 @@ begin
   RegisterVoiceAs(Voice, 'StyleTTS2 ' + PrettyName(Voice), Voice, MaxModels, IdleMinutes);
 end;
 
-{ What install.ps1 -Register did: trusts engine.cer, registers the engine's COM class and one Windows voice per
+{ What install.ps1 -Register did: trusts engine.cer if there is one, registers the engine's COM class and one Windows voice per
   styles\<voice> folder (all removed first, so after an update they match the folders exactly).
   /MAXMODELS=n and /IDLEMINUTES=n on the setup's command line set those values (default: the engine's auto, and 15). }
 procedure RegisterVoices;
@@ -1290,13 +1296,13 @@ begin
   IdleMinutes := StrToIntDef(ExpandConstant('{param:IdleMinutes|15}'), 15);
   RemoveVoiceTokens;
   DeleteAllDevCertificates;
-  if not FileExists(AppPath + '\engine.cer') then begin
-    SuppressibleMsgBox('This setup holds no engine.cer: it was built from an unsigned engine, which World of ' +
-                       'Warcraft will not load. The voices were not registered.', mbError, MB_OK, IDOK);
-    Exit;
-  end;
+#ifdef Unsigned
+  SuppressibleMsgBox('This setup was built from an unsigned engine, which World of Warcraft will not load. The ' +
+                     'voices were not registered.', mbError, MB_OK, IDOK);
+  Exit;
+#endif
   { Registered all the same: under Wine, whose crypt32 may not keep it, wine/install.sh trusts it after this setup. }
-  if not TrustEngineCertificate then
+  if FileExists(AppPath + '\engine.cer') and not TrustEngineCertificate then
     SuppressibleMsgBox('Could not trust the voice engine''s certificate (engine.cer), so World of Warcraft may ' +
                        'not load it: run this setup again.', mbError, MB_OK, IDOK);
   RegWriteStringValue(HKLM64, 'SOFTWARE\Classes\CLSID\{#Clsid}', '', 'StyleTTS2 SAPI engine');
@@ -1331,9 +1337,10 @@ var
   I: Integer;
 begin
   if CurStep = ssInstall then begin
-    { Every release has its own certificate: the installed engine's is no longer trusted, before its engine.cer is
-      replaced by this build's (which RegisterVoices then trusts). }
+    { The installed engine's own certificate, if it has one, is no longer trusted, and its engine.cer goes: this build
+      brings its own (which RegisterVoices then trusts) or, signed with Certum's, none. }
     UntrustEngineCertificate;
+    DeleteFile(AppPath + '\engine.cer');
     InstallModels;
   end
   else if CurStep = ssPostInstall then begin

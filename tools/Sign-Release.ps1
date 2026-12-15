@@ -1,13 +1,16 @@
 <#
 .SYNOPSIS
-    Signs a release build's DLLs (st2sapi.dll, libespeak-ng.dll; onnxruntime is Microsoft's) with a certificate made
-    for this build only, whose private key is deleted before the script ends. Its public part goes beside them as
-    engine.cer.
+    Signs a build's DLLs (st2sapi.dll, libespeak-ng.dll; onnxruntime is Microsoft's). -Certum: with the project's
+    Certum certificate, which Windows trusts (releases). Without it (test builds): with a certificate made for this
+    build only, whose private key is deleted before the script ends. Its public part goes beside them as engine.cer.
 
 .DESCRIPTION
-    WoW only loads signed voice engines, and signed DLLs they load. There is no kept signing key (2026-12-03): a key
-    that every install trusted could, if it leaked, sign anything for every player's PC.
-    The setup (and install.ps1) has the PC trust engine.cer (Trusted Root and Trusted Publishers), on Windows and
+    WoW only loads signed voice engines, and signed DLLs they load.
+
+    -Certum (since v1.4.0): tools\Sign-Certum.ps1 signs them; there is no engine.cer, and nothing for a PC to trust.
+
+    Without it: the key is not kept, since one that every install trusted could, if it leaked, sign anything for every
+    player's PC. The setup (and install.ps1) has the PC trust engine.cer (Trusted Root and Trusted Publishers), on Windows and
     under Wine alike. Its key no longer exists by then, so nothing else can ever be signed with it; the next release
     has another certificate, and its setup untrusts this one.
     The signatures are timestamped, so they stay valid after the certificate expires. Nothing is trusted on this PC,
@@ -15,12 +18,26 @@
 
 .EXAMPLE
     .\tools\Sign-Release.ps1 -Dir out -Version 1.2.3
+    .\tools\Sign-Release.ps1 -Dir out -Certum
 #>
-param([Parameter(Mandatory)][string]$Dir, [string]$Version = 'dev')
+param([Parameter(Mandatory)][string]$Dir, [string]$Version = 'dev', [switch]$Certum)
 
 $ErrorActionPreference = 'Stop'
 $files = @(Get-ChildItem $Dir -File -Filter *.dll)
 if (-not ($files | Where-Object Name -eq 'st2sapi.dll')) { throw "no st2sapi.dll in $Dir" }
+
+if ($Certum) {
+    $toSign = @()
+    foreach ($f in $files) {
+        $before = Get-AuthenticodeSignature $f.FullName
+        if ($before.Status -eq 'Valid') { Write-Host "$($f.Name): already signed by $($before.SignerCertificate.Subject)" }
+        else { $toSign += $f.FullName }
+    }
+    if ($toSign) { & (Join-Path $PSScriptRoot 'Sign-Certum.ps1') @toSign }
+    # The setup trusts an engine.cer when there is one: none may be left from an earlier build.
+    Remove-Item (Join-Path $Dir 'engine.cer') -ErrorAction SilentlyContinue
+    return
+}
 
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Quest To Speech StyleTTS2 Engine (build $Version)" `
     -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 3072 `

@@ -17,7 +17,7 @@ code, as with Spoken Players. Engine log: %LOCALAPPDATA%\StyleTTS2 Voices\st2sap
 The setup (installer/QuestToSpeechVoices.iss) no longer runs this script: it does what -Register does in its own code,
 so it needs no PowerShell and also installs under Wine. Keep the two in step (the token values, the certificate stores).
 -Register and -Unregister still work by hand:
-  install.ps1 -Register    # no copying: trust engine.cer (required), check the signatures, register the engine and
+  install.ps1 -Register    # no copying: trust engine.cer (a test build's), check the signatures, register the engine and
                            # one voice per styles\<model> folder already in -App (all voices removed first, so the
                            # tokens always match the folders)
   install.ps1 -Unregister  # its uninstaller: the voices, the engine's COM class and the certificates, files kept
@@ -26,7 +26,7 @@ Without the setup (README, "Installing without the setup"), from the unzipped Qu
                            # checked by its SHA-256 in voices-list\voices-info.txt (installer\ in a checkout); files
                            # already there and matching are kept, so it carries on where a stopped run left off
   install.ps1 -LocalCert   # admin: install them, signing the engine's DLLs with a certificate made on this PC (its
-                           # private key deleted straight after) instead of trusting the release's engine.cer
+                           # private key deleted straight after) instead of keeping the release's signatures
 -App is the install folder (default: where the setup installed the voices, if it did and another folder was chosen
 there; else C:\Program Files\StyleTTS2 Voices, the default until v1.0.0, if the engine is there or the old Spoken
 Players voicepack is in today's default; else C:\Program Files\Quest To Speech); -LogFile records the run (a transcript).
@@ -41,7 +41,7 @@ Players voicepack is in today's default; else C:\Program Files\Quest To Speech);
 param([switch]$Remove, [switch]$Test, [switch]$Child, [int]$Threads = 0, [int]$ShoutBlend = 20, [int]$ShoutStrong = 80, [int]$LivelyBlend = 50, [int]$MaxModels = -1, [int]$IdleMinutes = 15, [int]$DirectPlayback = 1,
       [switch]$Register, [switch]$Unregister, [string]$App, [string]$LogFile, [switch]$Download, [switch]$LocalCert)
 $ErrorActionPreference = 'Stop'
-if ($LocalCert -and $Register) { throw '-LocalCert signs while copying the engine: not with -Register (that one trusts engine.cer)' }
+if ($LocalCert -and $Register) { throw '-LocalCert signs while copying the engine: not with -Register (that one keeps its signatures)' }
 # The install folder: the setup's, as its uninstall entry has it (the player may have chosen another folder there; its
 # AppGuid is in installer/common.iss), so this script and the setup still find each other's install.
 if (-not $App) {
@@ -175,9 +175,10 @@ function Remove-OurCertificates {
         }
     }
 }
-# A release build is signed with a certificate made for that build only, its private key deleted in the build
-# (tools/Sign-Release.ps1: there is no kept signing key). Its public part ships beside it as engine.cer: the install
-# trusts that one instead of making its own.
+# A release is signed with the project's Certum certificate, which Windows trusts: there is nothing to add to the
+# certificate stores. A test build (and every release up to v1.3.1) is signed with a certificate made for that build
+# only, its private key deleted in the build (tools/Sign-Release.ps1). Its public part ships beside it as engine.cer:
+# the install trusts that one instead of making its own.
 function Remove-ReleaseCertificate {
     $cer = Join-Path $App 'engine.cer'
     if (-not (Test-Path $cer)) { return }
@@ -197,11 +198,21 @@ if ($Remove -or $Unregister) {
 
 if (-not (Test-Path (Join-Path $Src 'st2sapi.dll'))) { throw "no build at $Src" }
 $releaseCer = Join-Path $Src 'engine.cer'
-# -LocalCert: the release's engine.cer is not trusted or installed; the DLLs are signed here as a dev build's are.
+# Signed by a public authority, as a release is (not merely by a certificate this PC was made to trust: a dev build's
+# is its own issuer).
+function Test-PublicSignatures([string]$dir) {
+    foreach ($f in Get-ChildItem $dir -Filter *.dll) {
+        $sig = Get-AuthenticodeSignature $f.FullName
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Issuer -eq $sig.SignerCertificate.Subject) { return $false }
+    }
+    return $true
+}
+# -LocalCert: the release's signatures are not used, nor its engine.cer; the DLLs are signed here as a dev build's are.
 $useRelease = (Test-Path $releaseCer) -and -not $LocalCert
+$usePublic = -not $useRelease -and -not $LocalCert -and (Test-PublicSignatures $Src)
 if ($Register) {
-    # The setup has put the files in place: a setup only ever installs a release, signed with its build's certificate.
-    if (-not (Test-Path $releaseCer)) { throw "no engine.cer in ${App}: -Register is for a release (signed) install" }
+    # The setup has put the files in place: a setup only ever installs a signed engine.
+    if (-not $useRelease -and -not $usePublic) { throw "the engine in $App is not signed, and has no engine.cer: -Register is for a release (signed) install" }
 } else {
     New-Item -ItemType Directory -Force $App | Out-Null
     Remove-ReleaseCertificate  # the previous install's, if any (a dev build replacing a release, or a new certificate)
@@ -214,11 +225,17 @@ if ($Register) {
 }
 
 # WoW only loads signed voice engines (and signed DLLs they load: libespeak-ng.dll; onnxruntime is Microsoft's).
-# As Spoken Players' Sign-Engine.ps1: a fresh self-signed code-signing certificate, trusted on this PC (Trusted Root
+# A release's signatures are left as they are. Otherwise, as Spoken Players' Sign-Engine.ps1: a fresh self-signed code-signing certificate, trusted on this PC (Trusted Root
 # and Trusted Publishers), signs every DLL here that has no valid signature; then its private key is deleted, so it
 # can sign nothing else, ever. -Remove takes the certificates out again.
 Remove-OurCertificates
-if ($useRelease) {
+if ($usePublic) {
+    foreach ($f in Get-ChildItem $App -Filter *.dll) {
+        $sig = Get-AuthenticodeSignature $f.FullName
+        if ($sig.Status -ne 'Valid') { throw "$($f.Name) is not validly signed ($($sig.Status)): a damaged or changed release?" }
+        Write-Host "$($f.Name): signed by $($sig.SignerCertificate.Subject)"
+    }
+} elseif ($useRelease) {
     $release = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $releaseCer
     foreach ($store in 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') { Import-Certificate -FilePath $releaseCer -CertStoreLocation $store | Out-Null }
     Write-Host "trusted the release certificate $($release.Thumbprint) ($($release.Subject))"

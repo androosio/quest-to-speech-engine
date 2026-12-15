@@ -36,6 +36,6 @@ say so publicly:
    (private until the release; make it public before or with the first binary release).
 2. `licenses/`: espeak-ng GPL-3.0, onnxruntime MIT + ThirdPartyNotices, StyleTTS2 MIT, LICENSE-BREEZE, NOTICE.
 3. The synthetic-voice notice in the installer, the addon description and the model card.
-4. Code signing: WoW only loads signed voice engines. A release is signed by the release workflow with a certificate
-   made for that build only (its key deleted in the build), and the setup trusts its `engine.cer`; `install.ps1` uses
-   a throwaway self-signed certificate per install for dev builds (README, Signing). There is no kept signing key.
+4. Code signing: WoW only loads signed voice engines. A release is signed by the release workflow with the project's
+   Certum open source certificate, which is for free, non-commercial software only; test builds and `install.ps1`'s dev
+   builds use throwaway self-signed certificates (README, Signing).

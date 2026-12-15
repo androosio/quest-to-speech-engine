@@ -16,8 +16,8 @@ Wine's SAPI lacks for WoW. Tested with WoW on CachyOS (Steam, Proton).
   playback (WASAPI), `src/st2fx.h` per-voice effects (`fx.txt`), `src/st2resample.h` the resampler.
 - `src/st2say.cpp`: test CLI (no SAPI). `src/st2host.cpp` (`build_host.cmd`): a test host that drives the real
   `st2sapi.dll` from a voices folder without installing or registering anything, and needs no signature.
-- `install.ps1`: installer: copies the build, signs the DLLs (WoW only loads signed engines) or, for a release, trusts
-  its certificate (`engine.cer`; see Signing), and registers the voices. `-Register` / `-Unregister`: the same without
+- `install.ps1`: installer: copies the build, signs the DLLs (WoW only loads signed engines; a release's are signed
+  already, and a test build's certificate, `engine.cer`, is trusted: see Signing), and registers the voices. `-Register` / `-Unregister`: the same without
   copying, for the setup. `-Download` / `-LocalCert`: installing without the setup (below).
 - `installer/`: the Inno Setup setup (`QuestToSpeechVoices-Setup.exe`): engine + voices, models from Hugging Face.
 - `build.cmd`: the MSVC build (`build.sh` runs it from WSL); `tools/`: release signing, setup build, `voices-info.py`.
@@ -81,14 +81,15 @@ cuts the end-of-sentence pop in the final punctuation token, as `render_ckpt.py`
 ## Releases
 
 `.github/workflows/release.yml` builds the engine on GitHub's Windows runner (onnxruntime and espeak-ng downloads pinned
-by SHA-256), runs an espeak smoke test with `st2say.exe` (not shipped), signs the DLLs with a certificate made for that
-build (`tools/Sign-Release.ps1`, timestamped; see Signing) and publishes `QuestToSpeechEngine.zip` (engine,
-espeak-ng-data, `engine.cer`, `install.ps1`, `VERSION`, `voices-list\` for `install.ps1 -Download`, licences; no voices):
+by SHA-256), runs an espeak smoke test with `st2say.exe` (not shipped), signs the DLLs (`tools/Sign-Release.ps1`,
+timestamped; see Signing) and publishes `QuestToSpeechEngine.zip` (engine,
+espeak-ng-data, `install.ps1`, `VERSION`, `voices-list\` for `install.ps1 -Download`, licences; no voices):
 
 - push a tag `v<major>.<minor>.<patch>`: a GitHub release;
-- Actions tab, Run workflow: the pre-release "Test build" (tag `test-build`), replaced on each run.
+- Actions tab, Run workflow: the pre-release "Test build" (tag `test-build`), replaced on each run. It is signed as a
+  release only if "Sign with the Certum certificate" is ticked.
 
-It needs no secrets. The workflow then builds the setup from the packaged engine (The setup, below) and
+The workflow then builds the setup from the packaged engine (The setup, below) and
 `QuestToSpeechVoices-Linux.zip` (`wine/Build-Wine.ps1`), and publishes both beside the zip. Everything the build takes in is pinned: the GitHub actions by commit, onnxruntime, espeak-ng and Inno
 Setup by SHA-256 (`tools/Get-Pinned.ps1`); to update one, change its version and its commit or hash together.
 
@@ -101,23 +102,27 @@ Releases up to v1.2.0 were published before this step and have no attestation.
 
 ## Signing
 
-WoW only loads a voice engine whose signature Windows trusts, and the same for the DLLs it loads. There is no kept
-signing key (2026-12-03): a key every install trusted could, if it leaked, sign anything for every player's PC.
+WoW only loads a voice engine whose signature Windows trusts, and the same for the DLLs it loads.
 
-- **A release.** The workflow makes a self-signed code-signing certificate for that build only ("Quest To Speech
-  StyleTTS2 Engine (build <version>)"), signs the DLLs with it and deletes its private key in the same step
-  (`tools/Sign-Release.ps1`). Its public part ships as `engine.cer`; the setup has the PC trust it (Trusted Root and
-  Trusted Publishers), with no PowerShell, on Windows and under Wine alike. An update untrusts the previous release's
-  certificate; uninstalling removes it.
+- **A release** (since v1.4.0) is signed with an open source code-signing certificate from Certum, which Windows trusts
+  as it is: the setup adds nothing to the PC's certificate stores, and removes what an earlier release added. Signed are
+  the engine's DLLs, the setup, its uninstaller and SapiFix (`tools/Sign-Certum.ps1`). The key stays in Certum's cloud.
+  The workflow signs through [ssign](https://github.com/Le-Syl21/ssign), built from a pinned source. Its login (the
+  secrets `CERTUM_EMAIL` and `CERTUM_OTP`) is in the protected `signing` environment: each run that signs waits for the
+  maintainer's approval.
+- **A test build** (and every release up to v1.3.1): the workflow makes a self-signed code-signing certificate for that
+  build only ("Quest To Speech StyleTTS2 Engine (build <version>)"), signs the DLLs with it and deletes its private key
+  in the same step (`tools/Sign-Release.ps1`). Its public part ships as `engine.cer`; the setup has the PC trust it
+  (Trusted Root and Trusted Publishers), with no PowerShell, on Windows and under Wine alike. An update untrusts the
+  previous build's certificate; uninstalling removes it. This setup is unsigned.
 - **A dev build** (`install.ps1`, no `engine.cer`), or `install.ps1 -LocalCert`: a certificate made on the PC, its
   private key deleted straight after signing.
-- The setup itself is unsigned, so Windows shows "Windows protected your PC" when it is run. Only a certificate from a
-  public authority changes that (and only once Windows has seen enough downloads).
+- Windows may still show "Windows protected your PC" when a release's setup is run, until it has seen enough downloads
+  signed with the certificate.
 
 ## Installing without the setup
 
-For anyone who would rather not run an unsigned .exe, or trust a certificate made by someone else. Every step is a
-PowerShell script you can read first, and nothing from this project goes into the PC's certificate stores.
+For anyone who would rather not run a downloaded .exe. Every step is a PowerShell script you can read first.
 
 1. Download `QuestToSpeechEngine.zip` from the
    [latest release](https://github.com/androosio/quest-to-speech-engine/releases/latest) and unzip it. It holds the engine (signed at build time;
@@ -138,8 +143,8 @@ PowerShell script you can read first, and nothing from this project goes into th
 
    This copies everything to `C:\Program Files\Quest To Speech` (`-App` for another folder) and registers the voices.
    WoW only loads a signed engine, so the script creates a certificate on your PC and trusts it. It then signs the
-   engine's DLLs with it and deletes the private key, so the certificate can't sign anything else. The release's
-   `engine.cer` is not used.
+   engine's DLLs with it and deletes the private key, so the certificate can't sign anything else. Without `-LocalCert`,
+   a release since v1.4.0 keeps its own signatures, and nothing is added to the PC's certificate stores.
 
 To remove it: `.\install.ps1 -Remove` (admin). It deletes the folder, the voices and the certificate.
 
@@ -156,7 +161,7 @@ package, each voice's small files (style `.bin` files, `model.txt`, `espeak.txt`
 `lively.txt` / `speed.txt` where a voice has them; each model's `.interj` marker), and the accent-group models, which it
 downloads from Hugging Face (each checked by SHA-256, from the commit the setup was built at; every URL is listed on the
 Ready page) or takes from a `voices\` folder beside it. Then it does what `install.ps1 -Register` does, in its own code, with no
-PowerShell (so it also runs under Wine): trust `engine.cer` (crypt32; see Signing), register the engine and one voice per
+PowerShell (so it also runs under Wine): trust a test build's `engine.cer` (crypt32; see Signing), register the engine and one voice per
 `styles\<voice>`; command line `/MAXMODELS=n /IDLEMINUTES=n`, default auto and 15.
 
 Voices installed already (by a setup or install.ps1): it lists each group as new, changed or unchanged and offers

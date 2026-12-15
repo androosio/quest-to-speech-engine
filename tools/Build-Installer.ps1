@@ -25,8 +25,10 @@
     the models Hugging Face does not have as listed are copied into <Out>\voices\, where the setup takes them from (it
     looks there for any model it needs); keep that folder beside the setup.
 
-    -Unsigned: an engine without engine.cer or signatures (a dev build), to test the build only: the setup
-    refuses such an install. -NoCompile: everything but ISCC (writes installer\build\).
+    -Certum: signs the setup and its uninstaller with the project's Certum certificate (tools\Sign-Certum.ps1, which
+    says what it needs). The engine must be signed with it too (tools\Sign-Release.ps1 -Certum).
+
+    -Unsigned: an engine without signatures (a dev build), to test the build only: the setup refuses such an install. -NoCompile: everything but ISCC (writes installer\build\).
 
 .EXAMPLE
     .\tools\Build-Installer.ps1 -Engine C:\temp\QuestToSpeechEngine
@@ -38,6 +40,7 @@ param(
     [string]$Out,
     [string]$Version = "$(Get-Date -Format 'yyyy.M.d').$([int](Get-Date -Format 'HHmm'))",
     [switch]$Unsigned,
+    [switch]$Certum,
     [switch]$NoCompile
 )
 
@@ -64,7 +67,9 @@ function Quote([string]$text) { '"' + $text.Replace('{', '{{').Replace('"', '""'
 # A model's name from its file: 'tauren_shared.front.onnx' -> 'tauren_shared'.
 function Get-ModelName([string]$file) { $file -replace '(\.front|\.gen)?\.onnx$', '' }
 
-# 1. The engine: the release package, signed with its build's certificate (whose public part, engine.cer, is in it).
+# 1. The engine: the release package, signed with the project's Certum certificate, or (a test build) with its build's
+#    certificate, whose public part, engine.cer, is in it.
+if ($Unsigned -and $Certum) { throw '-Unsigned and -Certum exclude each other' }
 $iscc = if ($NoCompile) { $null } else { Find-Iscc }
 foreach ($f in 'st2sapi.dll', 'libespeak-ng.dll', 'st2_onnxruntime.dll', 'espeak-ng-data') {
     if (-not (Test-Path (Join-Path $Engine $f))) {
@@ -75,7 +80,18 @@ if ($Unsigned) {
     Write-Warning 'unsigned (-Unsigned): a setup to test the build only; it refuses to register its install'
 } else {
     $cer = Join-Path $Engine 'engine.cer'
-    if (-not (Test-Path $cer)) { throw "no engine.cer in ${Engine}: not a signed release (tools\Sign-Release.ps1)" }
+    if ($Certum -and (Test-Path $cer)) { throw "engine.cer in ${Engine}: signed for a test build, not with -Certum" }
+}
+if (-not $Unsigned -and -not (Test-Path $cer)) {
+    foreach ($dll in 'st2sapi.dll', 'libespeak-ng.dll', 'st2_onnxruntime.dll') {
+        $sig = Get-AuthenticodeSignature (Join-Path $Engine $dll)
+        # Valid on this PC is not enough: a dev build's own certificate, trusted here only, is that too.
+        if ($sig.Status -ne 'Valid' -or ($dll -ne 'st2_onnxruntime.dll' -and $sig.SignerCertificate.Issuer -notlike '*Certum*')) {
+            throw "$dll is not signed with the Certum certificate ($($sig.Status)), and there is no engine.cer in $Engine (tools\Sign-Release.ps1)"
+        }
+        Write-Host "${dll}: signed by $($sig.SignerCertificate.Subject)"
+    }
+} elseif (-not $Unsigned) {
     $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cer
     # This PC need not trust the certificate (UnknownError: its root is not trusted here); the setup has the PCs it
     # installs on trust it (the setup, as install.ps1 -Register).
@@ -266,7 +282,17 @@ if ($beside) { Write-Host "  from $voicesOut (beside the setup): $($beside.Path 
 if ($NoCompile) { Write-Host "not compiled (-NoCompile): $Build"; return }
 $arguments = @('/Q', "/O$Out", "/DVersion=$Version", "/DEngine=$Engine", "/DBuild=$Build", "/DRepoRoot=$Root",
                (Join-Path $Installer 'QuestToSpeechVoices.iss'))
+if ($Unsigned) { $arguments = @('/DUnsigned') + $arguments }
+if ($Certum) {
+    # Inno Setup has the uninstaller, then the setup, signed by this command ($f: the file, $q: a quote).
+    $sign = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File $q' + (Join-Path $PSScriptRoot 'Sign-Certum.ps1') + '$q $f'
+    $arguments = @('/DSignCertum', "/Scertum=$sign") + $arguments
+}
 & $iscc @arguments
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup could not compile the setup (exit code $LASTEXITCODE)" }
 $setup = Get-Item (Join-Path $Out 'QuestToSpeechVoices-Setup.exe')
+if ($Certum) {
+    $sig = Get-AuthenticodeSignature $setup.FullName
+    if ($sig.Status -ne 'Valid') { throw "the setup is not validly signed ($($sig.Status))" }
+}
 Write-Host "Built: $($setup.FullName) ($([Math]::Round($setup.Length / 1MB, 1)) MB), version $Version" -ForegroundColor Green

@@ -77,11 +77,13 @@ Disabled by default as it can cause crashes"). Wine has a SAPI, but not all that
 1. runs the voices' setup (beside it, else its own release's, downloaded from the engine's GitHub
    releases and run only if its SHA-256 is the one written into this release's `install.sh`). The
    setup registers the voices in its own code, with no PowerShell, which Wine lacks;
-2. trusts the engine's certificate (`engine.cer`): the setup does it with crypt32, and this writes
-   it into the trust stores' registry keys too (`reg import`), in case Wine did not keep it;
-3. trusts SapiFix's certificate (it is signed as the engine is: WoW loads no SAPI engine whose
-   signature it does not trust) and installs SapiFix (`sapifix.dll`, in `C:\Program Files\SapiFix`,
-   registered with `regsvr32`),
+2. for a test build (and releases up to v1.3.1), trusts the engine's own certificate
+   (`engine.cer`): the setup does it with crypt32, and this writes it into the trust stores'
+   registry keys too (`reg import`), in case Wine did not keep it. A release is signed with a Certum
+   certificate, whose root Wine takes from the Linux system's own, and needs nothing trusted;
+3. installs SapiFix (`sapifix.dll`, in `C:\Program Files\SapiFix`, registered with `regsvr32`). It
+   is signed as the engine is (WoW loads no SAPI engine whose signature it does not trust), so a
+   test build's certificate, `sapifix.cer`, is trusted too. SapiFix is
    the *TreatAs* class of SAPI's SpVoice and SpStream, so WoW gets it where it asks for them. Its
    voice passes the speaking on to Wine's, the SAPI XML turned into SSML that Wine reads into the
    same rate, pitch and volume, split at the bookmarks, and raises the events itself; its stream
@@ -107,6 +109,8 @@ powershell -ExecutionPolicy Bypass -File wine\Build-Wine.ps1
 builds `QuestToSpeechVoices-Linux.zip` (`install.sh`, `sapifix.dll`, `sapifix.cer` and this file)
 into `out-wine\`, its parts in `out-wine\build\`. It signs `sapifix.dll` with a certificate made for
 the build, its private key deleted straight after; no administrator, and this PC never trusts it.
+With `-Certum` (the release workflow), it signs with the project's Certum certificate instead, and
+the zip has no `sapifix.cer`.
 The zip's `install.sh` has the SHA-256 of `sapifix.dll` and `sapifix.cer` (and, in a release, of
 the voices' setup) written in.
 
