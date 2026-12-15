@@ -463,6 +463,9 @@ static Ort::Env& GlobalEnv(int threads) {
     const char* spin = getenv("ST2_SPIN");  // tests: ST2_SPIN=0 turns the idle spinning off
     to.SetGlobalSpinControl(!(spin && *spin == '0'));
     env = std::make_unique<Ort::Env>(to, ORT_LOGGING_LEVEL_WARNING, "st2");
+    // The Windows onnxruntime.dll logs usage events (model file names and hashes, run counts and durations, errors)
+    // to Windows' diagnostic data service, which may upload them to Microsoft. Players never agreed to that: off.
+    env->DisableTelemetryEvents();
   }
   return *env;
 }
