@@ -5,8 +5,11 @@ The voice engine and the voices it installs. The addon has its own changelog.
 ## Unreleased
 
 - The setup and the voice engine are now signed with a certificate Windows recognises. The setup no longer adds a certificate of its own to your PC, and updating removes the one an earlier version added.
+- A new narrator voice, the Wizard. This needs an addon version that lists it.
+- The Irish narrators and all the human and undead voices are retrained, and some ordinary humans have a new voice. Updating downloads these two voice models again.
 - The dracthyr voices, which read slowly, and Toddy's now read faster, without a change in pitch.
 - The addon can give a single line an effect, such as a ghost's echo for an ancestral spirit, without a separate voice for it. This needs an addon version that uses it.
+- Windows: the engine no longer lets onnxruntime, the Microsoft library that runs the voices, log usage events to Windows' diagnostic data service, which may send them to Microsoft depending on your Windows privacy settings.
 - For voice makers: `speed.txt` in a voice's style folder sets each speaker's own reading speed, and the `{fx:...}` code sets a line's effect. Both are described in the README.
 
 ## 1.3.1 (2026-12-09)
