@@ -269,15 +269,24 @@ Write-Host "signed with a certificate made on this PC; its private key is delete
 $dll = Join-Path $App 'st2sapi.dll'
 # 2026-12-13 (engine 1.4.0): each model also as models\<model>.ort, made by the engine just copied (as the setup's
 # PrepareOrtModels does): it loads with no per-user cache and no slow first load. Made anew on every copy (an .ort only
-# fits the engine and onnxruntime that wrote it); a model that fails loads from its .onnx. Then this user's old engine
+# fits the onnxruntime that wrote it). Once made and checked, the installed .onnx goes: one copy of each model is enough
+# (the one beside this script stays). A conversion that fails is tried 3 times, then this stops. Then this user's old engine
 # caches (%LOCALAPPDATA%\StyleTTS2 Voices\<model>.onnx.<key>.ort) go: nothing uses them now.
 if (-not $Register) {
     $models = Join-Path $App 'models'
-    Get-ChildItem $models -File -Filter '*.ort*' -ErrorAction SilentlyContinue | Remove-Item -Force
+    Get-ChildItem $models -File -Filter '*.ort.tmp' -ErrorAction SilentlyContinue | Remove-Item -Force
     foreach ($m in Get-ChildItem $models -File -Filter '*.onnx' -ErrorAction SilentlyContinue) {
-        $p = Start-Process -FilePath "$env:WINDIR\System32\rundll32.exe" -ArgumentList "`"$dll`",ConvertModel `"$($m.FullName)`"" -Wait -PassThru -WindowStyle Hidden
-        Write-Host $(if ($p.ExitCode -eq 0) { "made models\$($m.BaseName).ort" } else { "could not make models\$($m.BaseName).ort (see the engine log): $($m.Name) is used" })
+        for ($try = 1; ; $try++) {
+            $p = Start-Process -FilePath "$env:WINDIR\System32\rundll32.exe" -ArgumentList "`"$dll`",ConvertModel `"$($m.FullName)`"" -Wait -PassThru -WindowStyle Hidden
+            if ($p.ExitCode -eq 0) { break }
+            if ($try -ge 3) { throw "could not make models\$($m.BaseName).ort, 3 times (the engine log says why: %LOCALAPPDATA%\StyleTTS2 Voices\st2sapi.log). Check the disk's free space and your antivirus, then run this again" }
+            Start-Sleep -Seconds (2 * $try)
+        }
+        Remove-Item -LiteralPath $m.FullName -Force
+        Write-Host "made models\$($m.BaseName).ort"
     }
+    # The setup's list of the .ort files it made: these may be other models, so it is to download its own again.
+    Remove-Item (Join-Path $models 'ort-files.txt') -Force -ErrorAction SilentlyContinue
     Get-ChildItem (Join-Path $env:LOCALAPPDATA 'StyleTTS2 Voices') -File -Filter '*.onnx.*.ort' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -303,7 +312,8 @@ function Register-Voice([string]$Token, [string]$name, $d) {
     $mname = if (Test-Path $mt) { (Get-Content $mt -First 1).Trim() } else { $m }
     $own = Join-Path $App "models\$mname.onnx"
     $ownStream = Join-Path $App "models\$mname.front.onnx"
-    Set-ItemProperty $key 'ModelPath' $(if ((Test-Path $own) -or (Test-Path $ownStream)) { $own } else { Join-Path $App 'model.onnx' })
+    $ownOrt = Join-Path $App "models\$mname.front.ort"  # its .onnx is deleted once this is made (above)
+    Set-ItemProperty $key 'ModelPath' $(if ((Test-Path $own) -or (Test-Path $ownStream) -or (Test-Path $ownOrt) -or (Test-Path (Join-Path $App "models\$mname.ort"))) { $own } else { Join-Path $App 'model.onnx' })
     $esp = Join-Path $d.FullName 'espeak.txt'
     Set-ItemProperty $key 'EspeakVoice' $(if (Test-Path $esp) { (Get-Content $esp -First 1).Trim() } else { 'en-us' })
     Set-ItemProperty $key 'StyleDir' $d.FullName

@@ -6,6 +6,7 @@ The voice engine and the voices it installs. The addon has its own changelog.
 
 - The setup and the voice engine are now signed with a certificate Windows recognises. The setup no longer adds a certificate of its own to your PC, and updating removes the one an earlier version added.
 - The setup no longer freezes for a few seconds after the first Next when voices are already installed, and it says when it is waiting for Hugging Face.
+- The first line from each voice starts much sooner, most noticeably on slow PCs and the Steam Deck. The setup now prepares the voice models as it installs them, instead of leaving it to the first time you hear each one. The voices take about 2 GB on disk, and the copies that earlier versions made for each voice you heard, up to another 2 GB, are removed.
 - A new narrator voice, the Wizard. This needs an addon version that lists it.
 - The Irish narrators and all the human and undead voices are retrained, and some ordinary humans have a new voice. Updating downloads these two voice models again.
 - The dracthyr voices, which read slowly, and Toddy's now read faster, without a change in pitch.

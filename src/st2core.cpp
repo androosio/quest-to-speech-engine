@@ -360,7 +360,7 @@ static std::string OptimizedCachePath(const std::string& model) {
   dir = Narrow(buf) + "\\StyleTTS2 Voices";
   CreateDirectoryW(Wide(dir).c_str(), nullptr);
   WIN32_FILE_ATTRIBUTE_DATA fa;
-  if (!GetFileAttributesExW(Wide(model).c_str(), GetFileExInfoStandard, &fa)) return {};
+  if (!GetFileAttributesExW(Wide(model).c_str(), GetFileExInfoStandard, &fa)) fa = {};  // only its .ort is there: for DeleteOldCaches
   unsigned long long key = ((unsigned long long)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) ^ ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime);
   std::string base = model.substr(model.find_last_of("\\/") + 1);
   return dir + "\\" + base + "." + std::to_string(key) + ".ort";
@@ -439,6 +439,8 @@ static std::string OrtFileFor(const std::string& path) {
 // (~0.04 s for the front): no per-machine cache file and no slow first load (Deck in WoW: front 5.25 s -> ~0.6 s). An .ort file
 // is tied to the onnxruntime version that wrote it: if it will not open (a mismatch, a damaged file), the .onnx and its cache
 // are used as before and *how says why.
+// 2026-12-16: the setup deletes a model's .onnx once its .ort is made and opens (two copies were ~4 GB on the disk), so the
+// .onnx is usually not there to fall back on: then the error says to run the setup, which downloads it again.
 static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::string& path, std::vector<char>* bytes, std::string* how) {
   std::string ort = OrtFileFor(path);
   if (!ort.empty() && FileExists(ort)) {
@@ -459,6 +461,7 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
       bytes->clear(); bytes->shrink_to_fit();
       std::string msg = e.what();
       if (msg.size() > 120) msg.resize(120);
+      if (!FileExists(path)) throw std::runtime_error("cannot open " + ort + " (" + msg + "): run the voice engine setup again");
       *how = " (.ort failed: " + msg + "; used the .onnx)";
     }
   }
@@ -482,6 +485,9 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
   return std::make_unique<Ort::Session>(env, path.c_str(), so);
 #endif
 }
+
+// Whether a model's file is installed, as <model>.onnx or as its .ort alone.
+static bool ModelExists(const std::string& onnx) { return FileExists(onnx) || FileExists(OrtFileFor(onnx)); }
 
 static std::string WithSuffix(const std::string& model, const std::string& suffix) {
   std::string base = model;
@@ -511,6 +517,7 @@ static Ort::Env& GlobalEnv(int threads) {
 
 // 2026-12-13: <onnx> saved in onnxruntime's own format at the portable "basic" level, for OpenSession to load without a cache.
 // Uses this build's onnxruntime and custom ops, so the file matches the engine that ships with it (st2say --to-ort).
+// True only if the file written also opens: the setup then deletes the .onnx.
 bool SaveOrtModel(const std::string& onnx, const std::string& out, std::string* err) {
   try {
     Ort::Env& env = GlobalEnv(1);
@@ -520,11 +527,19 @@ bool SaveOrtModel(const std::string& onnx, const std::string& out, std::string* 
 #ifdef _WIN32
     std::wstring w = Wide(out);
     so.SetOptimizedModelFilePath(w.c_str());
-    Ort::Session s(env, Wide(onnx).c_str(), so);
+    { Ort::Session s(env, Wide(onnx).c_str(), so); }
 #else
     so.SetOptimizedModelFilePath(out.c_str());
-    Ort::Session s(env, onnx.c_str(), so);
+    { Ort::Session s(env, onnx.c_str(), so); }
 #endif
+    std::ifstream f = OpenIn(out, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("no " + out + " was written");
+    std::vector<char> bytes((size_t)f.tellg());
+    f.seekg(0); f.read(bytes.data(), (std::streamsize)bytes.size());
+    if (!f) throw std::runtime_error("cannot read " + out);
+    Ort::SessionOptions check = BaseOptions();
+    check.AddConfigEntry("session.load_model_format", "ORT");
+    Ort::Session s(env, bytes.data(), bytes.size(), check);
     return true;
   } catch (const std::exception& e) {
     *err = std::string("onnxruntime: ") + e.what();
@@ -538,7 +553,7 @@ bool Engine::Load(const std::string& modelPath, int threads, std::string* err, s
     impl_ = std::make_unique<Impl>();
     Ort::Env& env = GlobalEnv(threads);
     std::string fp = WithSuffix(modelPath, ".front.onnx"), gp = WithSuffix(modelPath, ".gen.onnx");
-    streaming_ = allowStreaming && FileExists(fp) && FileExists(gp);
+    streaming_ = allowStreaming && ModelExists(fp) && ModelExists(gp);
     Ort::Session* first;
     auto T = [] { return std::chrono::steady_clock::now(); };
     auto S = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };

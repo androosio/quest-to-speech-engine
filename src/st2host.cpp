@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
       std::string sd = dir + "\\styles\\" + folder;
       if (!Exists(sd)) { printf("ERR no style folder %s\n", folder.c_str()); fflush(stdout); voices.erase(folder); continue; }
       std::string m = FirstLine(sd + "\\model.txt", folder), model = dir + "\\models\\" + m + ".onnx";
-      if (!Exists(model) && !Exists(dir + "\\models\\" + m + ".front.onnx")) model = dir + "\\model.onnx";
+      if (!Exists(model) && !Exists(dir + "\\models\\" + m + ".front.onnx") && !Exists(dir + "\\models\\" + m + ".front.ort")) model = dir + "\\model.onnx";
       ISpObjectToken* tok = nullptr;
       HRESULT hr = CoCreateInstance(CLSID_SpObjectToken, nullptr, CLSCTX_ALL, IID_ISpObjectToken, (void**)&tok);
       if (SUCCEEDED(hr)) hr = tok->SetId(nullptr, (L"HKEY_CURRENT_USER\\SOFTWARE\\QuestToSpeechTest\\Tokens\\" + W(folder)).c_str(), TRUE);

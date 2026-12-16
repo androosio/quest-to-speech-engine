@@ -109,6 +109,10 @@ type
 
 const
   ManifestName = 'voices-installed.txt';
+  OrtListName = 'models\ort-files.txt';
+  { The first line of ort-files.txt. Change it only for an engine whose onnxruntime cannot open the .ort files an earlier
+    one wrote (test a new onnxruntime on old files): every player then downloads all the models again. }
+  OrtFormat = '# onnxruntime format 1';
 
 var
   VoiceFiles: array of TVoiceFile;
@@ -116,6 +120,7 @@ var
   VoiceDirs: TStringList;    { the voices (styles\<voice>) this setup installs }
   SmallDests: TStringList;   { every small file's Dest }
   Unlisted: TStringList;     { installed and not in this setup: 'models\<x>.onnx', 'styles\<voice>' }
+  ModelsFailed: Boolean;     { a model could not be prepared, and the player stopped trying (PrepareOrtModels) }
   VoicesInstalled: Boolean;  { models or voices in the install folder before this setup installs }
   Scanned: Boolean;
   ScannedPath: String;       { the install folder Scan looked at: chosen anew on the folder page, it is scanned again }
@@ -228,6 +233,9 @@ begin
   if FindFirst(AppPath + '\models\*.onnx', Found) then begin
     Result := True;
     FindClose(Found);
+  end else if FindFirst(AppPath + '\models\*.ort', Found) then begin
+    Result := True;
+    FindClose(Found);
   end;
   if (not Result) and FindFirst(AppPath + '\styles\*', Found) then
     try
@@ -291,6 +299,52 @@ begin
   end;
 end;
 
+{ The hash and size voices-installed.txt has for a model's .onnx, which is gone once its .ort is made: False when none. }
+function RecordedModel(Manifest: TStringList; Dest: String; var Hash: String; var Size: Integer): Boolean;
+var
+  I, Tab: Integer;
+  Line, Rest: String;
+begin
+  Result := False;
+  for I := 0 to Manifest.Count - 1 do begin
+    Line := Manifest[I];
+    Tab := Pos(#9, Line);
+    if (Tab = 0) or (Copy(Line, 1, 1) = '#') then Continue;
+    Rest := Copy(Line, Tab + 1, Length(Line));
+    Hash := Copy(Line, 1, Tab - 1);
+    Tab := Pos(#9, Rest);
+    if (Tab > 0) and (CompareText(Copy(Rest, Tab + 1, Length(Rest)), Dest) = 0) then begin
+      Size := StrToIntDef(Copy(Rest, 1, Tab - 1), 0);
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+{ The .ort files PrepareOrtModels made, a "<size> <file>" line each (tab-separated), in OrtFormat: empty when there is no
+  such list or it is of another format. }
+procedure LoadOrtList(List: TStringList);
+begin
+  List.Clear;
+  if not FileExists(AppPath + '\' + OrtListName) then Exit;
+  try
+    List.LoadFromFile(AppPath + '\' + OrtListName);
+  except
+    Log('Reading ' + OrtListName + ' failed: ' + GetExceptionMessage);
+  end;
+  if (List.Count = 0) or (List[0] <> OrtFormat) then List.Clear;
+end;
+
+{ Whether a model (models\<model>.onnx) is there as the .ort made from it, whole. }
+function OrtInstalled(List: TStringList; Dest: String): Boolean;
+var
+  Ort: String;
+  Size: Integer;
+begin
+  Ort := ChangeFileExt(Dest, '.ort');
+  Result := ListedSize(InstalledPath(Ort), Size) and (List.IndexOf(IntToStr(Size) + #9 + ExtractFileName(Ort)) >= 0);
+end;
+
 procedure SaveManifest;
 var
   Lines: TStringList;
@@ -316,6 +370,7 @@ var
   Found: TFindRec;
   I: Integer;
   Listed: Boolean;
+  Onnx: String;
 begin
   Unlisted.Clear;
   if FindFirst(AppPath + '\models\*.onnx', Found) then
@@ -325,6 +380,18 @@ begin
         for I := 0 to GetArrayLength(VoiceFiles) - 1 do
           if VoiceFiles[I].Model and (CompareText(VoiceFiles[I].Dest, 'models\' + Found.Name) = 0) then Listed := True;
         if not Listed then Unlisted.Add('models\' + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+  if FindFirst(AppPath + '\models\*.ort', Found) then  { the same for those whose .onnx is gone }
+    try
+      repeat
+        Onnx := 'models\' + ChangeFileExt(Found.Name, '.onnx');
+        Listed := Unlisted.IndexOf(Onnx) >= 0;
+        for I := 0 to GetArrayLength(VoiceFiles) - 1 do
+          if VoiceFiles[I].Model and (CompareText(VoiceFiles[I].Dest, Onnx) = 0) then Listed := True;
+        if not Listed then Unlisted.Add(Onnx);
       until not FindNext(Found);
     finally
       FindClose(Found);
@@ -343,12 +410,14 @@ end;
 
 { What is installed in place of each file: its hash from voices-installed.txt (when its size matches), else hashed, on a
   progress page when ShowProgress and there are models or many files to hash. Files installed as this setup has them are
-  not even opened (ListedSize). A small file changed by hand since, to the same size, is taken for the recorded one:
+  not even opened (ListedSize). A model is usually there as its .ort only (PrepareOrtModels): it is then the .onnx
+  voices-installed.txt has, if ort-files.txt lists that .ort. A small file changed by hand since, to the same size, is taken for the recorded one:
   that is only what the pages say, as the setup always installs all the small files.
   Done once for an install folder: again when the folder page's choice changed it. }
 procedure Scan(ShowProgress: Boolean);
 var
-  Manifest, Recorded: TStringList;
+  Manifest, Recorded, OrtList: TStringList;
+  Hash: String;
   Pending: array of Integer;
   I, N, Size, Models: Integer;
   Page: TOutputProgressWizardPage;
@@ -363,7 +432,9 @@ begin
   end;
   Manifest := TStringList.Create;
   Recorded := TStringList.Create;
+  OrtList := TStringList.Create;
   try
+    LoadOrtList(OrtList);
     if FileExists(AppPath + '\' + ManifestName) then
       try
         Manifest.LoadFromFile(AppPath + '\' + ManifestName);
@@ -387,8 +458,13 @@ begin
           N := N + 1;
           if VoiceFiles[I].Model then Models := Models + 1;
         end;
+      end else if VoiceFiles[I].Model and OrtInstalled(OrtList, VoiceFiles[I].Dest) and
+                  RecordedModel(Manifest, VoiceFiles[I].Dest, Hash, Size) then begin
+        VoiceFiles[I].Installed := Hash;
+        VoiceFiles[I].InstalledSize := Size;
       end;
   finally
+    OrtList.Free;
     Recorded.Free;
     Manifest.Free;
   end;
@@ -666,7 +742,9 @@ begin
     StatusMemo.Text := 'Voice groups, compared with what is installed:' + #13#10 + StatusText('  ', #13#10) + #13#10 +
       'Update downloads ' + IntToStr(Count) + ' of the ' + IntToStr(FullCount) + ' models (' + MB(Bytes) +
       '); a full reinstall downloads them all (' + MB(FullBytes) + ').' + #13#10#13#10 + FolderNote;
-  end;
+  end else if (CurPageID = wpFinished) and ModelsFailed then
+    WizardForm.FinishedLabel.Caption := 'Some voices are missing: their voice models could not be prepared.' + #13#10#13#10 +
+      'Run this setup again to add them. It downloads only what is missing.';
 end;
 
 function CreateFileW(Name: String; Access, Share, Security, Disposition, Flags, Template: Cardinal): Integer;
@@ -798,10 +876,20 @@ begin
   Result := True;
 end;
 
+function SetFileAttributes(FileName: String; Attributes: Cardinal): Boolean;
+  external 'SetFileAttributesW@kernel32.dll stdcall';
+
+{ DeleteFile, which leaves a read-only file where it is (models copied in from a read-only place are that). }
+function DeleteAnyFile(FileName: String): Boolean;
+begin
+  if FileExists(FileName) then SetFileAttributes(FileName, $80);  { FILE_ATTRIBUTE_NORMAL }
+  Result := DeleteFile(FileName);
+end;
+
 function MoveInto(From, Dest: String): Boolean;
 begin
   ForceDirectories(ExtractFileDir(Dest));
-  DeleteFile(Dest);
+  DeleteAnyFile(Dest);
   Result := RenameFile(From, Dest);
   if not Result then begin
     Result := FileCopy(From, Dest, False);
@@ -998,9 +1086,9 @@ begin
       Log('Removing ' + Unlisted[I] + ' (not in this setup)');
       if Copy(Unlisted[I], 1, 7) = 'models\' then begin
         DeleteOrtCaches(Unlisted[I]);
-        DeleteFile(InstalledPath(Unlisted[I]));
+        DeleteAnyFile(InstalledPath(Unlisted[I]));
         DeleteFile(InstalledPath(ChangeFileExt(Unlisted[I], '.interj')));  { its marker, if any }
-        DeleteFile(InstalledPath(ChangeFileExt(Unlisted[I], '.ort')));     { and its .ort }
+        DeleteAnyFile(InstalledPath(ChangeFileExt(Unlisted[I], '.ort')));     { and its .ort }
       end else
         DelTree(InstalledPath(Unlisted[I]), True, True, True);
     end;
@@ -1009,7 +1097,7 @@ begin
     if Pending[I] then begin
       DeleteOrtCaches(VoiceFiles[I].Dest);
       if CompareText(ExtractFileExt(VoiceFiles[I].Dest), '.onnx') = 0 then
-        DeleteFile(InstalledPath(ChangeFileExt(VoiceFiles[I].Dest, '.ort')));  { made from the old model: PrepareOrtModels makes it anew }
+        DeleteAnyFile(InstalledPath(ChangeFileExt(VoiceFiles[I].Dest, '.ort')));  { made from the old model: PrepareOrtModels makes it anew }
       if not MoveInto(StagePath(I), InstalledPath(VoiceFiles[I].Dest)) then
         RaiseException('Could not install ' + InstalledPath(VoiceFiles[I].Dest));
       VoiceFiles[I].Installed := VoiceFiles[I].Hash;
@@ -1038,41 +1126,66 @@ begin
     end;
 end;
 
-{ 2026-12-13 (engine 1.4.0): every model also in onnxruntime's own format, models\<model>.ort beside models\<model>.onnx,
-  made here by the engine just installed (rundll32 st2sapi.dll,ConvertModel; ~0.7 s a front model on a PC). The engine
-  loads it with no per-user cache and no slow first load (Steam Deck in WoW: a voice ready in ~1.3 s, was ~6 s the first
-  time). An .ort only fits the engine and onnxruntime that wrote it: models\ort-stamp.txt holds both DLLs' SHA-256, and
-  when either changes every .ort is made again. A model whose .ort cannot be made loads from its .onnx as before 1.4.0
-  (logged here and in the engine log); the next setup run tries it again. }
+{ 2026-12-13 (engine 1.4.0): every model in onnxruntime's own format, models\<model>.ort, made here from models\<model>.onnx
+  by the engine just installed (rundll32 st2sapi.dll,ConvertModel; ~0.7 s a front model on a PC, and it opens the file it
+  made). The engine loads it with no per-user cache and no slow first load (Steam Deck in WoW: a voice ready in ~1.3 s,
+  was ~6 s the first time). 2026-12-16: its .onnx is then deleted: both took ~4 GB. models\ort-files.txt lists the .ort
+  files made, written after each, so that the next setup knows them (Scan) and downloads only the models that changed.
+  A conversion that fails is tried 3 times, then the player is asked whether to keep trying. If not, the model goes
+  altogether (its .onnx may be what is wrong; an install never has some models as .onnx), its voices are not registered,
+  and neither is the version voice, so that the addon says to run the setup again, which downloads it again. Only a
+  model that is not this setup's (someone's own) is left as it is. }
+function ConvertModel(Onnx, Ort: String; var Size: Integer): Boolean;
+var
+  Attempt, Code: Integer;
+begin
+  Result := False;
+  Attempt := 0;
+  while not Result do begin
+    Attempt := Attempt + 1;
+    Code := -1;
+    Result := Exec(ExpandConstant('{sys}\rundll32.exe'), '"' + AppPath + '\st2sapi.dll",ConvertModel "' + Onnx + '"',
+                   AppPath, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and ListedSize(Ort, Size);
+    if Result then Exit;
+    Log('Converting ' + Onnx + ', attempt ' + IntToStr(Attempt) + ', failed (exit code ' + IntToStr(Code) + '; the engine log says why)');
+    if Attempt < 3 then Sleep(Attempt * 2000)
+    else begin
+      if SuppressibleMsgBox('The voice model ' + ExtractFileName(Onnx) + ' could not be prepared, 3 times over.' + #13#10#13#10 +
+           'Check that the disk is not full and that your antivirus is not blocking the voice engine, then click Retry. ' +
+           'Cancel finishes without the voices that use this model: run this setup again later to add them.',
+           mbError, MB_RETRYCANCEL, IDCANCEL) = IDCANCEL then Exit;
+      Attempt := 0;
+    end;
+  end;
+end;
+
 procedure PrepareOrtModels;
 var
-  Dir, Stamp, Ort: String;
-  Old: AnsiString;
-  Names: TStringList;
+  Dir, Ort: String;
+  Names, List: TStringList;
   Found: TFindRec;
-  I, Code: Integer;
-  Remake: Boolean;
+  I, J, Size: Integer;
+  Ours: Boolean;
 begin
   Dir := AppPath + '\models\';
-  Stamp := GetSHA256OfFile(AppPath + '\st2sapi.dll') + ' ' + GetSHA256OfFile(AppPath + '\st2_onnxruntime.dll');
-  Remake := not LoadStringFromFile(Dir + 'ort-stamp.txt', Old) or (Trim(String(Old)) <> Stamp);
-  { Left over: an engine change's .ort files, a stopped conversion's .tmp, an .ort whose model is gone. }
-  if FindFirst(Dir + '*.ort*', Found) then
-    try
-      repeat
-        Ort := Found.Name;
-        if Remake or (CompareText(ExtractFileExt(Ort), '.ort') <> 0) or not FileExists(Dir + ChangeFileExt(Ort, '.onnx')) then
-          DeleteFile(Dir + Ort);
-      until not FindNext(Found);
-    finally
-      FindClose(Found);
-    end;
+  DeleteFile(Dir + 'ort-stamp.txt');  { of 1.4.0's test builds }
   Names := TStringList.Create;
+  List := TStringList.Create;
   try
+    LoadOrtList(List);
+    if List.Count = 0 then List.Add(OrtFormat);
+    if FindFirst(Dir + '*.ort.tmp', Found) then  { a stopped conversion's }
+      try
+        repeat
+          DeleteFile(Dir + Found.Name);
+        until not FindNext(Found);
+      finally
+        FindClose(Found);
+      end;
     if FindFirst(Dir + '*.onnx', Found) then
       try
         repeat
-          if not FileExists(Dir + ChangeFileExt(Found.Name, '.ort')) then Names.Add(Found.Name);
+          Names.Add(Found.Name);
         until not FindNext(Found);
       finally
         FindClose(Found);
@@ -1082,15 +1195,34 @@ begin
         IntToStr(Names.Count) + ')...';
       WizardForm.FilenameLabel.Caption := Names[I];
       Ort := ChangeFileExt(Names[I], '.ort');
-      if Exec(ExpandConstant('{sys}\rundll32.exe'), '"' + AppPath + '\st2sapi.dll",ConvertModel "' + Dir + Names[I] + '"',
-              AppPath, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and FileExists(Dir + Ort) then
-        Log('Made models\' + Ort)
-      else
-        Log('Could not make models\' + Ort + ' (exit code ' + IntToStr(Code) + '): the engine loads ' + Names[I] + ' instead');
+      DeleteAnyFile(Dir + Ort);  { of an older model or engine }
+      for J := List.Count - 1 downto 1 do
+        if CompareText(Copy(List[J], Pos(#9, List[J]) + 1, Length(List[J])), Ort) = 0 then List.Delete(J);
+      if ConvertModel(Dir + Names[I], Dir + Ort, Size) then begin
+        List.Add(IntToStr(Size) + #9 + Ort);
+        List.SaveToFile(AppPath + '\' + OrtListName);
+        if DeleteAnyFile(Dir + Names[I]) then Log('Made models\' + Ort + ', removed ' + Names[I])
+        else Log('Made models\' + Ort + ', but could not remove ' + Names[I]);
+      end else begin
+        DeleteAnyFile(Dir + Ort);
+        Ours := False;
+        for J := 0 to GetArrayLength(VoiceFiles) - 1 do
+          if VoiceFiles[J].Model and (CompareText(VoiceFiles[J].Dest, 'models\' + Names[I]) = 0) then Ours := True;
+        Log('Could not make models\' + Ort);
+        if Ours then begin
+          ModelsFailed := True;
+          DeleteAnyFile(Dir + Names[I]);
+          Log('Removed ' + Names[I] + ': the next setup run downloads it again');
+        end;
+      end;
     end;
+    { The models removed since. }
+    for J := List.Count - 1 downto 1 do
+      if not FileExists(Dir + Copy(List[J], Pos(#9, List[J]) + 1, Length(List[J]))) then List.Delete(J);
+    List.SaveToFile(AppPath + '\' + OrtListName);
     WizardForm.FilenameLabel.Caption := '';
-    SaveStringToFile(Dir + 'ort-stamp.txt', Stamp, False);
   finally
+    List.Free;
     Names.Free;
   end;
 end;
@@ -1277,7 +1409,8 @@ begin
   { A voice's own model (models\<model>.onnx; model.txt names a shared accent-group one) wins over model.onnx. }
   Model := FirstLine(StyleDir + '\model.txt', Voice);
   ModelPath := AppPath + '\models\' + Model + '.onnx';
-  if not FileExists(ModelPath) and not FileExists(AppPath + '\models\' + Model + '.front.onnx') then
+  if not FileExists(ModelPath) and not FileExists(AppPath + '\models\' + Model + '.front.onnx') and
+     not FileExists(AppPath + '\models\' + Model + '.front.ort') and not FileExists(AppPath + '\models\' + Model + '.ort') then
     ModelPath := AppPath + '\model.onnx';
   if Copy(Voice, Length(Voice) - 6, 7) = '_female' then Gender := 'Female' else Gender := 'Male';
   RegWriteStringValue(HKLM64, Key, '', Name);
@@ -1310,6 +1443,17 @@ end;
 { What install.ps1 -Register did: trusts engine.cer if there is one, registers the engine's COM class and one Windows voice per
   styles\<voice> folder (all removed first, so after an update they match the folders exactly).
   /MAXMODELS=n and /IDLEMINUTES=n on the setup's command line set those values (default: the engine's auto, and 15). }
+{ Whether a voice's model is there: whole, or both files of the streaming pair. }
+function HasModel(Voice: String): Boolean;
+var
+  Base: String;
+begin
+  Base := AppPath + '\models\' + FirstLine(AppPath + '\styles\' + Voice + '\model.txt', Voice);
+  Result := FileExists(Base + '.ort') or FileExists(Base + '.onnx') or
+    ((FileExists(Base + '.front.ort') or FileExists(Base + '.front.onnx')) and
+     (FileExists(Base + '.gen.ort') or FileExists(Base + '.gen.onnx'))) or FileExists(AppPath + '\model.onnx');
+end;
+
 procedure RegisterVoices;
 var
   MaxModels, IdleMinutes, Count: Integer;
@@ -1337,7 +1481,10 @@ begin
   if FindFirst(AppPath + '\styles\*', Found) then
     try
       repeat
-        if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and (Found.Name <> '.') and (Found.Name <> '..') then begin
+        if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and (Found.Name <> '.') and (Found.Name <> '..') and
+           not HasModel(Found.Name) then
+          Log('Not registered, its model is not there: ' + Found.Name)
+        else if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and (Found.Name <> '.') and (Found.Name <> '..') then begin
           RegisterVoice(Found.Name, MaxModels, IdleMinutes);
           if Count = 0 then First := Found.Name;
           Count := Count + 1;
@@ -1351,10 +1498,16 @@ begin
     <setup version>": WoW tells addons only the voices' names, and the addon tells older voices and an older engine
     by it (2026-12-04: the engine's version added, the version lock). It speaks as the first voice, should anyone pick it. (Not
     the old voicepack's "Quest To Speech Voices <version>": the two install side by side.) }
-  if Count > 0 then
+  if (Count > 0) and not ModelsFailed then
     RegisterVoiceAs('version', '{#AppName} {#VoicesVersion} Engine {#Version}', First, MaxModels, IdleMinutes);
   if Count = 0 then
     SuppressibleMsgBox('The voice engine is installed, but no voices are: run this setup again.', mbError, MB_OK, IDOK);
+end;
+
+{ 20 when some models could not be prepared (PrepareOrtModels): for whoever runs the setup silently. }
+function GetCustomSetupExitCode: Integer;
+begin
+  if ModelsFailed then Result := 20 else Result := 0;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

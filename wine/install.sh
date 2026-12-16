@@ -613,7 +613,11 @@ else
     echo "Its log: $logs/voicepack-setup.log  What Wine printed: $log" >&2
     exit 1
   fi
-  echo "The voices' setup did not finish (exit code $status): going on with the voices installed before."
+  if [[ $status == 20 ]]; then  # the setup's GetCustomSetupExitCode
+    echo "Some voices are missing: their voice models could not be prepared. Is the disk full? Run this again to add them."
+  else
+    echo "The voices' setup did not finish (exit code $status): going on with the voices installed before."
+  fi
   echo "Its log: $logs/voicepack-setup.log"
 fi
 
