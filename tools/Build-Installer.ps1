@@ -89,7 +89,7 @@ if (-not $Unsigned -and -not (Test-Path $cer)) {
         if ($sig.Status -ne 'Valid' -or ($dll -ne 'st2_onnxruntime.dll' -and $sig.SignerCertificate.Issuer -notlike '*Certum*')) {
             throw "$dll is not signed with the Certum certificate ($($sig.Status)), and there is no engine.cer in $Engine (tools\Sign-Release.ps1)"
         }
-        Write-Host "${dll}: signed by $($sig.SignerCertificate.Subject)"
+        Write-Host "${dll}: signed by $($sig.SignerCertificate.Thumbprint)"
     }
 } elseif (-not $Unsigned) {
     $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cer

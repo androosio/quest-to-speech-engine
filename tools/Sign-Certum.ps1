@@ -12,6 +12,9 @@
     account's one-time codes: whoever has it can sign as the project). In the release workflow they are secrets of
     the protected "signing" environment. ssign keeps its login for 20 minutes in <temp>\ssign: -Forget deletes it.
 
+    Only the one certificate below ($Thumbprint) is accepted: Windows' SmartScreen builds up trust in a certificate, and
+    ssign takes the first one in the Certum account, whichever that is. Change it only when the certificate is renewed.
+
     Run by tools\Sign-Release.ps1 (the engine's DLLs), by Inno Setup (the setup and its uninstaller:
     tools\Build-Installer.ps1 -Certum) and by wine\Build-Wine.ps1 -Certum (sapifix.dll).
 
@@ -22,6 +25,8 @@
 param([Parameter(Position = 0, ValueFromRemainingArguments)][string[]]$Files, [switch]$Forget)
 
 $ErrorActionPreference = 'Stop'
+# Valid until 2027-12-16.
+$Thumbprint = '12327EA7F69C202D69306866E9353590B61C1846'
 if ($Forget) {
     # Where ssign may keep it: XDG_RUNTIME_DIR, else HOME\.cache, else the temp folder.
     $places = @([IO.Path]::GetTempPath())
@@ -53,6 +58,9 @@ foreach ($f in $Files) {
     $sig = Get-AuthenticodeSignature -LiteralPath $path
     if ($sig.Status -ne 'Valid') { throw "$path is not validly signed: $($sig.Status) $($sig.StatusMessage)" }
     if ($sig.SignerCertificate.Issuer -notlike '*Certum*') { throw "$path is signed by $($sig.SignerCertificate.Issuer), not Certum" }
+    if ($sig.SignerCertificate.Thumbprint -ne $Thumbprint) {
+        throw "$path is signed with another Certum certificate, $($sig.SignerCertificate.Thumbprint), not the project's, $Thumbprint"
+    }
     if (-not $sig.TimeStamperCertificate) { throw "$path has no timestamp" }
-    Write-Host "signed $(Split-Path $path -Leaf): $($sig.SignerCertificate.Subject)"
+    Write-Host "signed $(Split-Path $path -Leaf): $($sig.SignerCertificate.Thumbprint)"
 }
