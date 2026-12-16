@@ -2,7 +2,7 @@
 
 The voice engine and the voices it installs. The addon has its own changelog.
 
-## Unreleased
+## 1.4.0 (2026-12-17)
 
 - The setup and the voice engine are now signed with a certificate Windows recognises. The setup no longer adds a certificate of its own to your PC, and updating removes the one an earlier version added.
 - The setup no longer freezes for a few seconds after the first Next when voices are already installed, and it says when it is waiting for Hugging Face.
