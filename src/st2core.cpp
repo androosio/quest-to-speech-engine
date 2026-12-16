@@ -360,7 +360,7 @@ static std::string OptimizedCachePath(const std::string& model) {
   dir = Narrow(buf) + "\\StyleTTS2 Voices";
   CreateDirectoryW(Wide(dir).c_str(), nullptr);
   WIN32_FILE_ATTRIBUTE_DATA fa;
-  if (!GetFileAttributesExW(Wide(model).c_str(), GetFileExInfoStandard, &fa)) return {};
+  if (!GetFileAttributesExW(Wide(model).c_str(), GetFileExInfoStandard, &fa)) fa = {};  // only its .ort is there: for DeleteOldCaches
   unsigned long long key = ((unsigned long long)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) ^ ((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime);
   std::string base = model.substr(model.find_last_of("\\/") + 1);
   return dir + "\\" + base + "." + std::to_string(key) + ".ort";
@@ -374,7 +374,8 @@ static std::string OptimizedCachePath(const std::string& model) {
 // <model file>.<digits>.ort in the folder but `cache` itself. One still being read by another process stays (the
 // delete fails) and goes the next time. Two different copies of a same-named model (a dev build beside an install)
 // replace each other's cache: each then optimises again when it loads (~1 s).
-static void DeleteOldCaches(const std::string& cache) {
+// keep false (2026-12-13): `cache` goes too (the model now loads from its .ort: none of its caches is needed).
+static void DeleteOldCaches(const std::string& cache, bool keep = true) {
 #ifdef _WIN32
   size_t slash = cache.find_last_of('\\'), keyDot = cache.rfind('.', cache.size() - 5);  // the '.' before <key>.ort
   if (slash == std::string::npos || keyDot == std::string::npos || keyDot < slash) return;
@@ -387,11 +388,11 @@ static void DeleteOldCaches(const std::string& cache) {
     if (name.size() <= stem.size() + 4 || _strnicmp(name.c_str(), stem.c_str(), stem.size()) != 0) continue;
     const std::string key = name.substr(stem.size(), name.size() - stem.size() - 4);
     if (key.find_first_not_of("0123456789") != std::string::npos) continue;  // "x.onnx." must not take "x.onnx.old.1.ort"
-    if (_stricmp((dir + name).c_str(), cache.c_str()) != 0) DeleteFileW(Wide(dir + name).c_str());
+    if (!keep || _stricmp((dir + name).c_str(), cache.c_str()) != 0) DeleteFileW(Wide(dir + name).c_str());
   } while (FindNextFileW(h, &fd));
   FindClose(h);
 #else
-  (void)cache;
+  (void)cache; (void)keep;
 #endif
 }
 
@@ -403,15 +404,8 @@ struct Engine::Impl {
 
 Engine::~Engine() = default;
 
-// One session, with a per-machine cache of its optimised graph (CPU-specific): the first load optimises and saves it
-// (~1.3 s), later loads read it with optimisation off (~0.5 s). Keyed by model size + mtime so a new model rebuilds it.
-// Sessions use the process-wide thread pool (GlobalEnv): the streaming front and generator then share one set of
-// threads, so neither's idle spinning sits on cores the other needs (separate pools made the first chunk 3x slower),
-// and spinning stays on (turning it off cost 10-25%).
-// Cached loads read the .ort file into memory once and let onnxruntime use its weights in place
-// (session.use_ort_model_bytes_directly / _for_initializers) instead of copying every initializer out of it; the
-// buffer must outlive the session (kept in Engine::Impl).
-static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::string& path, std::vector<char>* bytes) {
+// Session options every model gets (the .ort, cache and plain paths below add their own on top).
+static Ort::SessionOptions BaseOptions() {
   Ort::SessionOptions so;
   so.DisablePerSessionThreads();
   AddCustomOps(so);  // fused Snake/AdaIN ops (generator graphs made by styletts2/speed/runtime/fuse_*.py): exact, 25-35% faster
@@ -424,6 +418,54 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
     so.EnableProfiling(prof);
 #endif
   }
+  return so;
+}
+
+// <model>.ort for <model>.onnx ("" for other names).
+static std::string OrtFileFor(const std::string& path) {
+  return path.size() > 5 && path.compare(path.size() - 5, 5, ".onnx") == 0 ? path.substr(0, path.size() - 5) + ".ort" : "";
+}
+
+// One session, with a per-machine cache of its optimised graph (CPU-specific): the first load optimises and saves it
+// (~1.3 s), later loads read it with optimisation off (~0.5 s). Keyed by model size + mtime so a new model rebuilds it.
+// Sessions use the process-wide thread pool (GlobalEnv): the streaming front and generator then share one set of
+// threads, so neither's idle spinning sits on cores the other needs (separate pools made the first chunk 3x slower),
+// and spinning stays on (turning it off cost 10-25%).
+// Cached loads read the .ort file into memory once and let onnxruntime use its weights in place
+// (session.use_ort_model_bytes_directly / _for_initializers) instead of copying every initializer out of it; the
+// buffer must outlive the session (kept in Engine::Impl).
+// 2026-12-13: a model shipped in onnxruntime's own format, <model>.ort beside <model>.onnx (written by SaveOrtModel at the
+// portable "basic" level), is read in place like the cache below but with optimisation ON, so the rest is done at load
+// (~0.04 s for the front): no per-machine cache file and no slow first load (Deck in WoW: front 5.25 s -> ~0.6 s). An .ort file
+// is tied to the onnxruntime version that wrote it: if it will not open (a mismatch, a damaged file), the .onnx and its cache
+// are used as before and *how says why.
+// 2026-12-16: the setup deletes a model's .onnx once its .ort is made and opens (two copies were ~4 GB on the disk), so the
+// .onnx is usually not there to fall back on: then the error says to run the setup, which downloads it again.
+static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::string& path, std::vector<char>* bytes, std::string* how) {
+  std::string ort = OrtFileFor(path);
+  if (!ort.empty() && FileExists(ort)) {
+    try {
+      std::ifstream f = OpenIn(ort, std::ios::binary | std::ios::ate);
+      bytes->resize((size_t)f.tellg()); f.seekg(0); f.read(bytes->data(), (std::streamsize)bytes->size());
+      if (!f) throw std::runtime_error("cannot read the file");
+      Ort::SessionOptions so = BaseOptions();
+      so.AddConfigEntry("session.use_ort_model_bytes_directly", "1");
+      so.AddConfigEntry("session.use_ort_model_bytes_for_initializers", "1");
+      auto s = std::make_unique<Ort::Session>(env, bytes->data(), bytes->size(), so);
+      *how = " (.ort)";
+      // Caches of this model from engines before 1.4.0 (~150 MB each, per Windows user): unused while the .ort opens.
+      std::string cache = OptimizedCachePath(path);
+      if (!cache.empty()) DeleteOldCaches(cache, false);
+      return s;
+    } catch (const std::exception& e) {
+      bytes->clear(); bytes->shrink_to_fit();
+      std::string msg = e.what();
+      if (msg.size() > 120) msg.resize(120);
+      if (!FileExists(path)) throw std::runtime_error("cannot open " + ort + " (" + msg + "): run the voice engine setup again");
+      *how = " (.ort failed: " + msg + "; used the .onnx)";
+    }
+  }
+  Ort::SessionOptions so = BaseOptions();
   std::string cache = OptimizedCachePath(path);
   if (!cache.empty()) DeleteOldCaches(cache);  // on every load, not only when a new cache is written: old ones are there already
   if (!cache.empty() && FileExists(cache)) {
@@ -443,6 +485,9 @@ static std::unique_ptr<Ort::Session> OpenSession(Ort::Env& env, const std::strin
   return std::make_unique<Ort::Session>(env, path.c_str(), so);
 #endif
 }
+
+// Whether a model's file is installed, as <model>.onnx or as its .ort alone.
+static bool ModelExists(const std::string& onnx) { return FileExists(onnx) || FileExists(OrtFileFor(onnx)); }
 
 static std::string WithSuffix(const std::string& model, const std::string& suffix) {
   std::string base = model;
@@ -470,24 +515,59 @@ static Ort::Env& GlobalEnv(int threads) {
   return *env;
 }
 
+// 2026-12-13: <onnx> saved in onnxruntime's own format at the portable "basic" level, for OpenSession to load without a cache.
+// Uses this build's onnxruntime and custom ops, so the file matches the engine that ships with it (st2say --to-ort).
+// True only if the file written also opens: the setup then deletes the .onnx.
+bool SaveOrtModel(const std::string& onnx, const std::string& out, std::string* err) {
+  try {
+    Ort::Env& env = GlobalEnv(1);
+    Ort::SessionOptions so = BaseOptions();
+    so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
+    so.AddConfigEntry("session.save_model_format", "ORT");
+#ifdef _WIN32
+    std::wstring w = Wide(out);
+    so.SetOptimizedModelFilePath(w.c_str());
+    { Ort::Session s(env, Wide(onnx).c_str(), so); }
+#else
+    so.SetOptimizedModelFilePath(out.c_str());
+    { Ort::Session s(env, onnx.c_str(), so); }
+#endif
+    std::ifstream f = OpenIn(out, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("no " + out + " was written");
+    std::vector<char> bytes((size_t)f.tellg());
+    f.seekg(0); f.read(bytes.data(), (std::streamsize)bytes.size());
+    if (!f) throw std::runtime_error("cannot read " + out);
+    Ort::SessionOptions check = BaseOptions();
+    check.AddConfigEntry("session.load_model_format", "ORT");
+    Ort::Session s(env, bytes.data(), bytes.size(), check);
+    return true;
+  } catch (const std::exception& e) {
+    *err = std::string("onnxruntime: ") + e.what();
+    return false;
+  }
+}
+
 bool Engine::Load(const std::string& modelPath, int threads, std::string* err, std::string* note, bool allowStreaming) {
   interj_ = getenv("ST2_INTERJ") != nullptr || FileExists(WithSuffix(modelPath, ".interj"));
   try {
     impl_ = std::make_unique<Impl>();
     Ort::Env& env = GlobalEnv(threads);
     std::string fp = WithSuffix(modelPath, ".front.onnx"), gp = WithSuffix(modelPath, ".gen.onnx");
-    streaming_ = allowStreaming && FileExists(fp) && FileExists(gp);
+    streaming_ = allowStreaming && ModelExists(fp) && ModelExists(gp);
     Ort::Session* first;
     auto T = [] { return std::chrono::steady_clock::now(); };
     auto S = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };
-    char tm[96] = "";
+    std::string tm, howF, howG, howW;
     if (streaming_) {
-      auto t0 = T(); impl_->front = OpenSession(env, fp, &impl_->frontBytes); double tf = S(t0);
-      t0 = T(); impl_->gen = OpenSession(env, gp, &impl_->genBytes); double tg = S(t0);
-      snprintf(tm, sizeof tm, ": front %.2fs, generator %.2fs", tf, tg);
+      auto t0 = T(); impl_->front = OpenSession(env, fp, &impl_->frontBytes, &howF); double tf = S(t0);
+      t0 = T(); impl_->gen = OpenSession(env, gp, &impl_->genBytes, &howG); double tg = S(t0);
+      char b[64];
+      snprintf(b, sizeof b, ": front %.2fs", tf); tm = b + howF;
+      snprintf(b, sizeof b, ", generator %.2fs", tg); tm += b + howG;
       first = impl_->front.get();
     } else {
-      impl_->whole = OpenSession(env, modelPath, &impl_->wholeBytes);
+      impl_->whole = OpenSession(env, modelPath, &impl_->wholeBytes, &howW);
+      tm = howW;
       first = impl_->whole.get();
     }
     Ort::AllocatorWithDefaultOptions a;
@@ -686,7 +766,7 @@ struct ChunkPlanner {
 }  // namespace
 
 // Streaming, as styletts2/speed/stream/stream.py (the reference implementation it was checked against).
-// live: someone hears the chunks as they come. Else (a warm-up, an effect voice, a short sentence's tries) the sentence is one
+// live: someone hears the chunks as they come. Else (an effect voice, a short sentence's tries) the sentence is one
 // chunk: no overlap to compute twice. headStart: seconds from this call before which playback can't start anyway (a prefetched
 // sentence: the one before it is still playing): the plan may use that time, down to one chunk when the whole sentence fits in it.
 bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<float>& style, float speed, const ChunkFn& onChunk, bool trimLead, bool live, double headStart,
@@ -794,7 +874,7 @@ bool Engine::RunStreaming(const std::vector<int64_t>& ids, const std::vector<flo
     auto out = impl_->gen->Run(W > 2 * kMaxChunk ? ShrinkingRunOptions() : Ort::RunOptions{nullptr}, gin, in.data(), in.size(), &gout, 1);
     const double chunkSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (k == 0) rate = chunkSec / (W + kFixedFrames);
-    if (genRan_) LearnSpeed(chunkSec / (W + kFixedFrames));  // not a model's first run: that one is slow (see the warm-up)
+    if (genRan_) LearnSpeed(chunkSec / (W + kFixedFrames));  // not a model's first run: that one can be slower
     if (trace) fprintf(stderr, "chunk %zu: frames %lld window %lld made in %.3fs\n", k, (long long)(e - s), (long long)W, chunkSec);
     const float* w = out[0].GetTensorData<float>();
     size_t wn = out[0].GetTensorTypeAndShapeInfo().GetElementCount();
@@ -1164,12 +1244,9 @@ std::shared_ptr<Engine> GetSharedEngine(const std::string& modelPath, int thread
     try {
       e = std::shared_ptr<Engine>(new Engine, [modelPath, id](Engine* p) { DestroyEngine(modelPath, id, p); });
       ok = e->Load(modelPath, threads, err, note, allowStreaming);
-      if (ok) {
-        std::vector<float> warm, style(kStyleDim, 0.f); std::string werr;
-        auto t0 = Clock::now();
-        e->Synthesize("Hello there.", style, 1.0f, &warm, &werr);  // first run is ~1 s slower: pay it at load, not on a quest line (8+ letters since 2026-12-05: "Hi." would take the short-sentence carrier route)
-        if (note) { char b[48]; snprintf(b, sizeof b, ", warm-up %.2fs", Since(t0, Clock::now())); *note += b; }
-      }
+      // 2026-12-13: no warm-up sentence after the load any more. It paid a model's slow first run (~1 s once) at load; that
+      // cost is gone now (not pinned down why; the .ort loading era): without it a voice is ready ~0.4 s sooner on the Deck
+      // (0.1 s on a PC) and its first line starts ~0.04 s later on average (st2host through Proton, 3 models x 2 rounds).
     } catch (const std::exception& ex) {
       *err = std::string("model load: ") + ex.what();
       ok = false;

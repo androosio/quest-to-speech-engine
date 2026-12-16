@@ -895,6 +895,32 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void** ppv) {
 // Never unload the DLL: the model cache, the detached synthesis/prefetch/trim threads live for the process (models
 // themselves are unloaded by the cache: MaxModels, IdleMinutes).
 STDAPI DllCanUnloadNow() { return S_FALSE; }
+// 2026-12-13: rundll32.exe "<install>\st2sapi.dll",ConvertModel <model.onnx>  writes <model>.ort beside it (st2core
+// SaveOrtModel: this engine's onnxruntime and custom ops), which the engine then loads without a per-user cache. The setup
+// (and install.ps1) run it for every model after installing: an .ort file only fits the onnxruntime that wrote it, so it is
+// made where the engine is installed, not downloaded. Written to <model>.ort.tmp first, then moved over <model>.ort, so a
+// stopped conversion leaves no half file. Exit code (ExitProcess: rundll32 has none of its own): 0 = made, 1 = failed;
+// either way one line in the engine log.
+extern "C" void CALLBACK ConvertModelW(HWND, HINSTANCE, LPWSTR cmdLine, int) {
+  std::wstring w = cmdLine ? cmdLine : L"";
+  while (!w.empty() && (w.back() == L' ' || w.back() == L'\t' || w.back() == L'"')) w.pop_back();
+  size_t b = w.find_first_not_of(L" \t\"");
+  w = b == std::wstring::npos ? L"" : w.substr(b);
+  const std::string onnx = Utf8(w.c_str(), (ULONG)w.size());
+  std::string err;
+  bool ok = false;
+  auto t0 = std::chrono::steady_clock::now();
+  if (onnx.size() <= 5 || _stricmp(onnx.c_str() + onnx.size() - 5, ".onnx") != 0) err = "not an .onnx file";
+  else if (st2::InitRuntime(ModuleDir(), &err)) {
+    const std::string ort = onnx.substr(0, onnx.size() - 5) + ".ort", tmp = ort + ".tmp";
+    const std::wstring wt = std::wstring(w.begin(), w.end() - 5) + L".ort.tmp", wo = std::wstring(w.begin(), w.end() - 5) + L".ort";
+    ok = st2::SaveOrtModel(onnx, tmp, &err);
+    if (ok && !MoveFileExW(wt.c_str(), wo.c_str(), MOVEFILE_REPLACE_EXISTING)) { ok = false; err = Fmt("cannot rename %s (error %lu)", tmp.c_str(), GetLastError()); }
+    if (!ok) DeleteFileW(wt.c_str());
+  }
+  Log(ok ? Fmt("converted %s to .ort in %.2fs", onnx.c_str(), Secs(t0)) : "ConvertModel " + onnx + ": " + err);
+  ExitProcess(ok ? 0 : 1);
+}
 // Registration (COM class + voice tokens) is done by install.ps1, not regsvr32.
 STDAPI DllRegisterServer() { return S_OK; }
 STDAPI DllUnregisterServer() { return S_OK; }

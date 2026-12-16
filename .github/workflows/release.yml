@@ -1,10 +1,13 @@
-# Builds the engine on Windows, signs its DLLs with a certificate made for this build only (tools/Sign-Release.ps1: the
-# private key is deleted in the same step; there is no kept signing key and no signing secret) and publishes it as
-# QuestToSpeechEngine.zip, and the voices' setup (QuestToSpeechVoices-Setup.exe: that engine + the voices, models
-# downloaded from Hugging Face). The setup itself is not signed. With them, QuestToSpeechVoices-Linux.zip
-# (wine/Build-Wine.ps1): what runs that setup in WoW's Wine or Proton prefix, with SapiFix.
-#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with all three
-#   Run workflow (Actions tab)           -> the pre-release "Test build" (tag test-build), replaced on each run
+# Builds the engine on Windows, signs its DLLs and publishes it as QuestToSpeechEngine.zip, and the voices' setup
+# (QuestToSpeechVoices-Setup.exe: that engine + the voices, models downloaded from Hugging Face). With them,
+# QuestToSpeechVoices-Linux.zip (wine/Build-Wine.ps1): what runs that setup in WoW's Wine or Proton prefix, with SapiFix.
+#   push a tag v<major>.<minor>.<patch>  -> a GitHub release with all three, signed with the Certum certificate
+#   Run workflow (Actions tab)           -> the pre-release "Test build" (tag test-build), replaced on each run; signed
+#                                           with Certum only if that box is ticked
+# Signing (README, Signing): with Certum, the DLLs, the setup, its uninstaller and SapiFix (tools/Sign-Certum.ps1). Such
+# a run uses the "signing" environment: it waits for the owner's approval, and only then can it read CERTUM_EMAIL and
+# CERTUM_OTP, which only the signing steps are given. Otherwise the DLLs are signed with a certificate made for that build
+# only (tools/Sign-Release.ps1: its private key is deleted in the same step), and the setup is unsigned.
 # Everything the build takes in is pinned: the actions by commit, the downloads (onnxruntime, espeak-ng, Inno Setup) by
 # SHA-256. To update one, change its version and its commit or hash together.
 # The zip holds the engine only (no voices) and voices-list\ (the setup's voices list): unzip it, run install.ps1 -Download
@@ -17,6 +20,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      certum:
+        description: Sign with the Certum certificate, as a release is (waits for approval)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,10 +46,16 @@ env:
   # https://github.com/jrsoftware/issrc/releases (tag is-6_7_4)
   INNO_VERSION: '6.7.4'
   INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+  # https://crates.io/crates/ssign: signs with Certum's cloud. Built from source; its Cargo.lock pins what it uses, by
+  # SHA-256. It is given the Certum login: read the changes before updating it (ssign-core too, in that Cargo.lock).
+  SSIGN_VERSION: '0.1.12'
+  SSIGN_SHA256: e907e2693da7693115c468a778bfeacc287eb21627f19fe94305fc7f4d469477
+  CERTUM: ${{ github.ref_type == 'tag' || inputs.certum == true }}
 
 jobs:
   build:
     runs-on: windows-latest
+    environment: ${{ (github.ref_type == 'tag' || inputs.certum == true) && 'signing' || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
@@ -83,7 +97,27 @@ jobs:
           $out
           Remove-Item out\st2say.exe  # the test CLI: not shipped (nor signed)
 
-      - name: Sign (a certificate for this build only; its key is deleted)
+      - name: Build ssign (pinned)
+        if: env.CERTUM == 'true'
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          . tools\Get-Pinned.ps1
+          Get-Pinned "https://static.crates.io/crates/ssign/ssign-$env:SSIGN_VERSION.crate" deps\ssign.tar.gz $env:SSIGN_SHA256
+          tar -xzf deps\ssign.tar.gz -C deps
+          if ($LASTEXITCODE -ne 0) { throw "tar failed ($LASTEXITCODE)" }
+          cargo install --path "deps\ssign-$env:SSIGN_VERSION" --locked --root deps\ssign
+          if ($LASTEXITCODE -ne 0) { throw "cargo install failed ($LASTEXITCODE)" }
+          "SSIGN=$((Resolve-Path deps\ssign\bin\ssign.exe).Path)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Sign the engine (Certum)
+        if: env.CERTUM == 'true'
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+        run: '& tools\Sign-Release.ps1 -Dir out -Certum'
+
+      - name: Sign the engine (a certificate for this build only; its key is deleted)
+        if: env.CERTUM != 'true'
         run: '& tools\Sign-Release.ps1 -Dir out -Version $env:VERSION'
 
       - name: Package
@@ -115,15 +149,25 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "the Inno Setup installer failed ($($p.ExitCode))" }
 
       - name: Build the setup
-        run: '& tools\Build-Installer.ps1 -Engine pkg\QuestToSpeechEngine -Version $env:VERSION -Out setup'
+        env:
+          CERTUM_EMAIL: ${{ env.CERTUM == 'true' && secrets.CERTUM_EMAIL || '' }}
+          CERTUM_OTP: ${{ env.CERTUM == 'true' && secrets.CERTUM_OTP || '' }}
+        run: '& tools\Build-Installer.ps1 -Engine pkg\QuestToSpeechEngine -Version $env:VERSION -Out setup -Certum:($env:CERTUM -eq ''true'')'
 
       - name: Build the Linux zip (runs the setup under Wine and Proton, with SapiFix)
+        env:
+          CERTUM_EMAIL: ${{ env.CERTUM == 'true' && secrets.CERTUM_EMAIL || '' }}
+          CERTUM_OTP: ${{ env.CERTUM == 'true' && secrets.CERTUM_OTP || '' }}
         run: |
           # Tied to the setup built above: the zip's install.sh downloads this release's setup and runs it only if it is
-          # this file (its SHA-256, written into install.sh with sapifix.dll's and sapifix.cer's).
+          # this file (its SHA-256, written into install.sh with SapiFix's). So the setup is signed before this.
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'test-build' }
-          & wine\Build-Wine.ps1 -Out linux -Setup setup\QuestToSpeechVoices-Setup.exe -Tag $tag
+          & wine\Build-Wine.ps1 -Out linux -Setup setup\QuestToSpeechVoices-Setup.exe -Tag $tag -Certum:($env:CERTUM -eq 'true')
           Get-Item linux\QuestToSpeechVoices-Linux.zip | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - name: Delete the Certum login
+        if: always() && env.CERTUM == 'true'
+        run: '& tools\Sign-Certum.ps1 -Forget'
 
       # Signed build provenance for what is published (and the engine's DLLs in it): anyone can check that a file came
       # from this repository's workflow at this commit, with gh attestation verify <file> -R <this repository>.
@@ -163,7 +207,7 @@ jobs:
             QuestToSpeechEngine.zip
             setup/QuestToSpeechVoices-Setup.exe
             linux/QuestToSpeechVoices-Linux.zip
-          # In every release's notes, above the generated list of changes: the setup is unsigned, so Windows warns.
+          # In every release's notes, above the generated list of changes.
           body: |
             ## Installing
 
@@ -177,10 +221,10 @@ jobs:
             `gh attestation verify <file> -R androosio/quest-to-speech-engine` checks that it was built by this repository's
             release workflow, and shows the commit.
 
-            > **Windows may say "Windows protected your PC" when you run the setup.** The setup is not yet signed with a
-            > certificate Windows recognises, so SmartScreen warns about it; the warning is about the signature, not about
-            > anything found in the file. Click **More info**, then **Run anyway**. The engine is open source: its code
-            > is in this repository, and this setup was built from it by GitHub Actions.
+            > **Windows may still say "Windows protected your PC" when you run the setup.** The setup is signed with a
+            > Certum open source certificate, but SmartScreen also warns about files that few people have downloaded yet;
+            > the warning is not about anything found in the file. Click **More info**, then **Run anyway**. The engine is
+            > open source: its code is in this repository, and this setup was built from it by GitHub Actions.
 
             More at [www.questtospeech.net](https://www.questtospeech.net).
           generate_release_notes: true

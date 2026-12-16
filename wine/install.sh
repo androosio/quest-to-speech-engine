@@ -3,8 +3,9 @@
 # with the Proton or Wine that prefix was made with (so the prefix is not upgraded to another one):
 #  1. runs the voices' Windows setup in it (beside this script, else this release's, downloaded and checked by its
 #     SHA-256): the voice engine and every voice, the voices downloaded from Hugging Face;
-#  2. installs SapiFix (sapifix.dll, beside this script), which WoW's speech needs from Wine's SAPI, and trusts its
-#     certificate and the engine's: WoW loads no SAPI engine whose signature it does not trust;
+#  2. installs SapiFix (sapifix.dll, beside this script), which WoW's speech needs from Wine's SAPI. WoW loads no SAPI
+#     engine whose signature it does not trust: a release is signed with a certificate Wine knows; a test build brings
+#     its own (sapifix.cer and the engine's engine.cer), which this trusts in the prefix;
 #  3. tells WoW to speak with Windows' voices (winePlatformTTS in Config.wtf) and turns Wine's DXCore off for it.
 # Run it again to update: only the voices that changed are downloaded. Nothing outside the prefix changes but its
 # logs, in ~/.cache/quest-to-speech.
@@ -18,7 +19,8 @@
 set -euo pipefail
 
 # This release's voices' setup and SapiFix, by SHA-256: wine/Build-Wine.ps1 fills these in for the zip. With no setup
-# pinned (the repository's copy, or a dev build), the latest release's setup is downloaded, unchecked.
+# pinned (the repository's copy, or a dev build), the latest release's setup is downloaded, unchecked. A SapiFix pinned
+# with no certificate is signed with a certificate Wine knows: there is no sapifix.cer.
 setup_url=
 setup_sha256=
 sapifix_sha256=
@@ -57,19 +59,21 @@ sha256() { sha256sum "$1" | cut -c1-64; }
 # SapiFix, beside this script (the zip; wine\Build-Wine.ps1 builds and signs it on Windows).
 dll=$here/sapifix.dll
 cer=$here/sapifix.cer
+if [[ -n $sapifix_sha256 && -z $sapifixcer_sha256 ]]; then cer=; fi
 if [[ $mode != uninstall ]]; then
-  if [[ ! -f $dll || ! -f $cer ]]; then
+  if [[ ! -f $dll ]] || [[ -n $cer && ! -f $cer ]]; then
     if [[ -f $here/Build-Wine.ps1 ]]; then
       echo "This is the repository's copy of install.sh: SapiFix, which it installs, is built on Windows by" >&2
       echo "wine\Build-Wine.ps1, into out-wine\QuestToSpeechVoices-Linux.zip: unzip that and run its install.sh." >&2
     else
-      echo "sapifix.dll and sapifix.cer are not beside this script: unzip all of" >&2
+      echo "sapifix.dll${cer:+ or sapifix.cer} is not beside this script: unzip all of" >&2
       echo "QuestToSpeechVoices-Linux.zip and run the install.sh in it (from any folder)." >&2
     fi
     exit 1
   fi
-  if [[ -n $sapifix_sha256 ]] && [[ $(sha256 "$dll") != "$sapifix_sha256" || $(sha256 "$cer") != "$sapifixcer_sha256" ]]; then
-    echo "sapifix.dll or sapifix.cer is not the one this release was built with: download" >&2
+  if [[ -n $sapifix_sha256 && $(sha256 "$dll") != "$sapifix_sha256" ]] ||
+     [[ -n $cer && -n $sapifixcer_sha256 && $(sha256 "$cer") != "$sapifixcer_sha256" ]]; then
+    echo "sapifix.dll${cer:+ or sapifix.cer} is not the one this release was built with: download" >&2
     echo "QuestToSpeechVoices-Linux.zip again and unzip all of it." >&2
     exit 1
   fi
@@ -609,12 +613,17 @@ else
     echo "Its log: $logs/voicepack-setup.log  What Wine printed: $log" >&2
     exit 1
   fi
-  echo "The voices' setup did not finish (exit code $status): going on with the voices installed before."
+  if [[ $status == 20 ]]; then  # the setup's GetCustomSetupExitCode
+    echo "Some voices are missing: their voice models could not be prepared. Is the disk full? Run this again to add them."
+  else
+    echo "The voices' setup did not finish (exit code $status): going on with the voices installed before."
+  fi
   echo "Its log: $logs/voicepack-setup.log"
 fi
 
-# 2. The certificates and SapiFix. The engine's certificate: the setup trusts it with crypt32; it is written into the
-# stores' registry keys here too, in case Wine's crypt32 did not keep it. Where the setup put it, its log says.
+# 2. The certificates and SapiFix. The engine's certificate, if it has its own (a test build's, or a release up to
+# v1.3.1): the setup trusts it with crypt32; it is written into the stores' registry keys here too, in case Wine's
+# crypt32 did not keep it. Where the setup put it, its log says.
 location=$(tr -d '\r' <"$pack_log" | sed -n 's/.*Dest filename: \(.*\)\\engine\.cer$/\1/p' | tail -1)
 [[ -n $location ]] || location=$(registry_values voices InstallLocation | head -1)
 engine_cer=
@@ -622,20 +631,24 @@ if [[ -n $location ]] && engine_cer=$(linux_path "$location\\engine.cer") && [[ 
   :
 else
   engine_cer=
-  echo "Note: could not find the engine's certificate (engine.cer); the setup's own trust of it stands."
+  if [[ -n $cer ]]; then
+    echo "Note: could not find the engine's certificate (engine.cer); the setup's own trust of it stands."
+  fi
 fi
 
-new=$(thumbprint "$cer")
+new=
+if [[ -n $cer ]]; then new=$(thumbprint "$cer"); fi
 old=$(registry_values sapifix Certificate | head -1)
 mapfile -t folders < <(wow_folders)
 {
   printf 'REGEDIT4\r\n\r\n'
   if [[ -n $engine_cer ]]; then reg_trust "$engine_cer"; fi
-  # SapiFix is signed as the engine is, with a certificate made for each build: the one trusted is noted under
+  # SapiFix is signed as the engine is. With a certificate made for its build: the one trusted is noted under
   # Software\SapiFix, so the next build's replaces it and uninstalling takes it out.
-  reg_trust "$cer"
+  if [[ -n $new ]]; then reg_trust "$cer"; fi
   if [[ -n $old && ${old^^} != "$new" ]]; then reg_untrust "$old"; fi
-  printf '[HKEY_LOCAL_MACHINE\\Software\\SapiFix]\r\n"Certificate"="%s"\r\n\r\n' "$new"
+  if [[ -n $new ]]; then printf '[HKEY_LOCAL_MACHINE\\Software\\SapiFix]\r\n"Certificate"="%s"\r\n\r\n' "$new"
+  else printf '[HKEY_LOCAL_MACHINE\\Software\\SapiFix]\r\n"Certificate"=-\r\n\r\n'; fi
   for folder in "${folders[@]}"; do
     while IFS= read -r game; do
       printf '[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\%s\\DllOverrides]\r\n"dxcore"=""\r\n\r\n' "$game"
@@ -662,7 +675,7 @@ status=$?
 set -e
 case $status in
   0) if [[ -n $engine_cer ]]; then echo "The engine's certificate is trusted ($(thumbprint "$engine_cer"))."; fi
-     echo "SapiFix is installed and registered (its certificate $new): WoW's speech goes through it." ;;
+     echo "SapiFix is installed and registered${new:+ (its certificate $new)}: WoW's speech goes through it." ;;
   11) echo "Could not write the certificates and WoW's setting into the prefix's registry. What Wine printed: $log" >&2; exit 1 ;;
   12) echo "Could not register SapiFix ($win_sapifix). What Wine printed: $log" >&2; exit 1 ;;
   *) echo "It did not finish (exit code $status). What Wine printed: $log" >&2; exit 1 ;;

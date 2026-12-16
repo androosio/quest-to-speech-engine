@@ -19,6 +19,10 @@ constexpr int kStyleDim = 256;
 // Windows: load st2_onnxruntime.dll from `dir` (no-op elsewhere). Call before Engine::Load.
 bool InitRuntime(const std::string& dir, std::string* err);
 
+// Writes <onnx> in onnxruntime's own format (.ort, "basic" optimisation level) to <out>. A model with <model>.ort beside
+// <model>.onnx loads from it without the per-machine cache. Call InitRuntime first.
+bool SaveOrtModel(const std::string& onnx, const std::string& out, std::string* err);
+
 // Text front end (espeak-ng is process-global and not thread-safe; calls are serialised internally).
 bool InitEspeak(const std::string& dataDir, std::string* err);
 // phonemizer-equivalent, tokenized. interj (2026-11-29): interjections espeak spells out (Hm, Mm, Hmph, Grr, Shh, Pfft...)
@@ -65,7 +69,7 @@ class Engine {
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed, const ChunkFn& onChunk,
                   std::string* err, const std::string& voice = "en-us", bool trimLead = false, bool shortStyle = false, bool live = true,
                   double headStart = 0);
-  // Whole sentence into *pcm (warm-up, tests): nobody hears it as it is made, so a streaming model makes it in one chunk.
+  // Whole sentence into *pcm (tests): nobody hears it as it is made, so a streaming model makes it in one chunk.
   bool Synthesize(const std::string& sentence, const std::vector<float>& style, float speed,
                   std::vector<float>* pcm, std::string* err, const std::string& voice = "en-us", bool shortStyle = false);
   bool Streaming() const { return streaming_; }
