@@ -257,6 +257,18 @@ begin
   Result := CanChoose and (FullReinstall or RemoveOldBox.Checked);
 end;
 
+{ A file's size, from its folder's listing; False if it is not there. Not FileSize, which opens the file: the first time
+  a file is opened Windows takes ~2 ms over it (its virus scanner), 3-4 s for all the voices' files. }
+function ListedSize(FileName: String; var Size: Integer): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := FindFirst(FileName, Found);
+  if not Result then Exit;
+  Size := Found.SizeLow;
+  FindClose(Found);
+end;
+
 { The hash voices-installed.txt has for a file, if its size still matches: '' when none. }
 function ManifestHash(Manifest: TStringList; Dest: String; Size: Integer): String;
 var
@@ -329,12 +341,14 @@ begin
     end;
 end;
 
-{ What is installed in place of each file: the models' hashes from voices-installed.txt (when their size matches),
-  else hashed (the models a model at a time on a progress page when Page: a few seconds); the small files hashed.
+{ What is installed in place of each file: its hash from voices-installed.txt (when its size matches), else hashed, on a
+  progress page when ShowProgress and there are models or many files to hash. Files installed as this setup has them are
+  not even opened (ListedSize). A small file changed by hand since, to the same size, is taken for the recorded one:
+  that is only what the pages say, as the setup always installs all the small files.
   Done once for an install folder: again when the folder page's choice changed it. }
 procedure Scan(ShowProgress: Boolean);
 var
-  Manifest: TStringList;
+  Manifest, Recorded: TStringList;
   Pending: array of Integer;
   I, N, Size, Models: Integer;
   Page: TOutputProgressWizardPage;
@@ -348,19 +362,25 @@ begin
     VoiceFiles[I].InstalledSize := 0;
   end;
   Manifest := TStringList.Create;
+  Recorded := TStringList.Create;
   try
     if FileExists(AppPath + '\' + ManifestName) then
       try
         Manifest.LoadFromFile(AppPath + '\' + ManifestName);
+        Recorded.Assign(Manifest);
+        Recorded.Sort;
+        Recorded.Sorted := True;  { IndexOf is then quick: going through the lines here, for every file, takes seconds }
       except
         Log('Reading ' + ManifestName + ' failed: ' + GetExceptionMessage);
       end;
     N := 0;
     Models := 0;
     for I := 0 to GetArrayLength(VoiceFiles) - 1 do
-      if FileSize(InstalledPath(VoiceFiles[I].Dest), Size) then begin
+      if ListedSize(InstalledPath(VoiceFiles[I].Dest), Size) then begin
         VoiceFiles[I].InstalledSize := Size;
-        if VoiceFiles[I].Model then VoiceFiles[I].Installed := ManifestHash(Manifest, VoiceFiles[I].Dest, Size);
+        if Recorded.IndexOf(VoiceFiles[I].Hash + #9 + IntToStr(Size) + #9 + VoiceFiles[I].Dest) >= 0 then
+          VoiceFiles[I].Installed := VoiceFiles[I].Hash
+        else if VoiceFiles[I].Model then VoiceFiles[I].Installed := ManifestHash(Manifest, VoiceFiles[I].Dest, Size);
         if VoiceFiles[I].Installed = '' then begin
           SetArrayLength(Pending, N + 1);
           Pending[N] := I;
@@ -369,16 +389,17 @@ begin
         end;
       end;
   finally
+    Recorded.Free;
     Manifest.Free;
   end;
   Page := nil;
-  if ShowProgress and (Models > 0) then begin
+  if ShowProgress and ((Models > 0) or (N > 100)) then begin
     Page := CreateOutputProgressPage('Checking the installed voices', 'Only the models that changed are downloaded again.');
     Page.Show;
   end;
   try
     for I := 0 to N - 1 do begin
-      if Page <> nil then begin
+      if (Page <> nil) and (VoiceFiles[Pending[I]].Model or (I mod 20 = 0)) then begin
         Page.SetText('Checking ' + VoiceFiles[Pending[I]].Dest + '...', IntToStr(I + 1) + ' of ' + IntToStr(N));
         Page.SetProgress(I, N);
       end;
@@ -790,7 +811,8 @@ end;
 
 { The Hub's download count (huggingface.co/docs/hub/models-download-stats): Hugging Face counts one download per request
   for the repository's top-level config.json and none for the models themselves, so a run that downloads a model asks
-  for config.json once, first. Runs that download nothing (all up to date, or every model from a voices folder beside
+  for config.json once, after the first one (2026-12-16: it was asked for before, and once held everything up for 21 s
+  with nothing to see). Runs that download nothing (all up to date, or every model from a voices folder beside
   the setup) are not counted, nor are placeholder builds. A failure is only logged. }
 var
   DownloadCounted: Boolean;
@@ -833,13 +855,15 @@ begin
   end;
   TempName := VoiceFiles[I].Path;
   StringChangeEx(TempName, '/', '_', True);
-  CountDownload;
   Log('Downloading ' + ModelUrl(I));
   Attempt := 0;
   Done := False;
   while not Done do begin
     Attempt := Attempt + 1;
     DeleteFile(ExpandConstant('{tmp}\') + TempName);
+    { Until DownloadProgress has something to say: a connection that is not answered takes Windows ~20 s to give up on. }
+    SourceLabel.Caption := 'Connecting to Hugging Face for the ' + DownloadingName + ' model (' + DownloadingCount +
+      '), this can take up to a minute...' + #13#10 + ModelUrl(I);
     try
       DownloadTemporaryFile(ModelUrl(I), TempName, VoiceFiles[I].Hash, @DownloadProgress);
       Done := True;
@@ -865,6 +889,7 @@ begin
     end;
   end;
   if not MoveInto(ExpandConstant('{tmp}\') + TempName, Staged) then RaiseException('Could not save ' + Staged);
+  CountDownload;
 end;
 
 { The engine's per-user cache of a model's optimised graph (%LOCALAPPDATA%\StyleTTS2 Voices\<model>.onnx.<key>.ort,
