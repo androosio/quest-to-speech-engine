@@ -43,11 +43,11 @@ const QUESTS = {
     text: "Be welcome, priest. We have crossed many worlds, and on every one of them the people had stories to tell. Now you may hear them, in the old lands and in the new. One voice engine serves them all.",
     starts: [0.0,0.4,1.34,2.06,2.42,2.64,3.0,3.3,4.16,4.48,4.68,5.08,5.3,5.48,5.68,5.88,6.22,6.46,6.94,7.2,7.72,8.24,8.48,8.7,9.04,9.5,9.74,9.88,10.22,10.82,11.12,11.28,11.44,12.12,12.52,12.92,13.44,14.0,14.22],
   },
-  spirithealer: { // american_calm_v2_female sp:3 with {fx:ghost 0.5}, as the addon reads Spirit Healers
+  spirithealer: { // american_calm_v2_female sp:3 with {fx:ghost 0.5}, as the addon reads Spirit Healers; 400 ms more between sentences
     reader: "Spirit Healer",
     title: "Before You Go Back",
     text: "You have fallen, warrior. Do not be afraid, for it happens to everyone who stands in the fire. Rest here a moment, while I read to you. Then return to your body, and next time, try to move.",
-    starts: [0.0,0.38,0.62,1.5,2.5,2.8,3.04,3.26,3.82,4.48,4.62,5.08,5.3,5.8,6.1,6.56,6.8,6.9,7.82,8.14,8.46,8.7,9.1,9.7,9.9,10.2,10.42,10.84,11.38,11.76,12.02,12.22,12.62,13.28,13.62,14.26,14.64,14.84],
+    starts: [0.0,0.38,0.64,1.56,2.64,3.22,3.46,3.68,4.2,4.94,5.1,5.56,5.82,6.34,6.64,7.08,7.34,7.44,8.68,9.08,9.42,9.66,10.06,10.68,10.88,11.18,11.38,12.06,12.74,13.12,13.36,13.58,13.94,14.66,14.98,15.64,16.0,16.22],
   },
 };
 
