@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-tone="dark" data-type="software" data-radius="soft" data-ground="sand" data-buttons="pill" data-motion>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -14,222 +14,225 @@
 <meta property="og:image:alt" content="Quest To Speech (QTS), a World of Warcraft addon: every quest has a voice. The Lich King speaks beside his quest text.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.png" type="image/png">
-<meta name="theme-color" content="#120e0a">
+<meta name="theme-color" content="#0e2f37">
 <link rel="canonical" href="https://www.questtospeech.net/">
-<meta name="site-kind" content="software">
-<meta name="page-type" content="software">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400..700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/system.css">
-<link rel="stylesheet" href="assets/ui/cards.css">
-<link rel="stylesheet" href="assets/motion/motion.css">
-<link rel="stylesheet" href="assets/layout/layout.css">
-<link rel="stylesheet" href="assets/icons/icon.css">
-<style>
-:root {
-  --p-bg: #120e0a; --p-surface: #1c1610; --p-ink: #f3ece0; --p-muted: #b5a790;
-  --p-accent: #f8c23a; --p-accent-ink: #120e0a; --p-action: #f8c23a; --p-action-ink: #120e0a;
-  --p-inv-bg: #f3ece0; --p-inv-surface: #e1dacf; --p-inv-ink: #120e0a; --p-inv-muted: #5d5851;
-  --p-inv-accent: #120e0a; --p-inv-accent-ink: #f3ece0; --p-inv-action: #120e0a; --p-inv-action-ink: #f3ece0;
-  --font-display: "Outfit", system-ui, sans-serif;
-  --font-text: "Outfit", system-ui, sans-serif;
-  --font-mono: "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --display-weight: 400;
-  --display-tracking: -0.03em;
-  --display-tracking-xl: -0.04em;
-}
-</style>
-<link rel="stylesheet" href="assets/ui/base.css">
-<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
-<style>
-  .nav__logo svg { width: 28px; height: 28px; flex: none; }
-  .nav__actions { margin-left: auto; }
-
-  /* a short page: every section as tall as its content, one centred column (no side-by-side columns) */
-  html[data-type] main > :is(section, .section), html[data-type] footer.closing { height: auto; min-height: 0; padding: var(--s-8) 0; }
-  html[data-type] main > :is(section, .section) > .wrap, html[data-type] footer.closing > .wrap { height: auto; }
-  html[data-type] main > .hero { padding: calc(var(--nav) + var(--s-7)) 0 var(--s-8); }
-  html[data-type] main > .section { border-top: 1px solid var(--line); }
-  .col { width: 100%; max-width: 880px; margin-inline: auto; }
-  .col > * + * { margin-top: var(--s-5); }
-  .hero .hero__lead { max-width: 60ch; }
-  .hero__media.video { aspect-ratio: 16 / 9; background: #000; margin-top: var(--s-6); }
-  .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
-
-  /* the questions: each question a heading across the line (balanced lines only where it has to wrap), its answer a step quieter under it */
-  .faq > .faq__item { gap: var(--s-3); }
-  .faq .faq__item > h3 { font: 600 clamp(19px, .5vw + 16px, 22px)/1.3 var(--font-display); letter-spacing: -0.01em;
-                         color: var(--ink); max-width: none; text-wrap: balance; }
-  .faq .faq__item :is(p, li) { color: color-mix(in oklab, var(--ink) 84%, var(--bg)); }
-  .faq .faq__item :is(p, li) b { color: var(--ink); }
-  /* something to type (a chat command in WoW, a terminal line): a chip in the accent colour, the size of the text around it */
-  code { font: 500 .86em/1.2 var(--font-mono); color: var(--accent); white-space: nowrap;
-         padding: .16em .45em; border-radius: 6px; border: 1px solid var(--line-strong);
-         background: color-mix(in oklab, var(--ink) 7%, transparent); }
-
-  /* the two parts */
-  .need { padding: var(--s-4) var(--s-5); border-left: 3px solid var(--p-accent); background: var(--surface); border-radius: 0 var(--r-md) var(--r-md) 0; }
-  .need b { color: var(--p-accent); }
-  .parts { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--s-4); }
-  .parts li { display: flex; flex-direction: column; gap: var(--s-3); padding: var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); }
-  .parts li p { color: var(--muted); margin: 0; flex: 1; }
-  .parts .tag { font-size: var(--t-small); color: var(--p-accent); font-weight: 500; margin-left: var(--s-2); }
-  .parts .btn { align-self: start; }
-
-  .warn { padding: var(--s-4) var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); color: var(--muted); }
-  .warn b { color: var(--ink); font-weight: 500; }
-  .warn > * + * { margin-top: var(--s-3); }
-  .closing__links { margin-top: var(--s-8); }
-  .rec { padding: var(--s-5); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
-  .rec > * + * { margin-top: var(--s-3); }
-  .rec h3 { font: 500 var(--t-lead)/1.4 var(--font-text); letter-spacing: 0; }
-  .rec p, .rec li { color: var(--muted); }
-  .rec b { color: var(--ink); font-weight: 500; }
-  .rec ul { margin: 0; padding-left: 1.2em; display: grid; gap: var(--s-2); }
-  .rec .btn { margin-top: var(--s-4); }
-
-  /* FAQ, one column */
-  .faq :is(.faq__item, details) p { max-width: none; }
-  .faq__item ul { margin: 0; padding-left: 1.2em; display: grid; gap: var(--s-2); }
-
-  /* footer: one row of links instead of a grid */
-  .foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-4) var(--s-6); }
-  .footer .foot-links { display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-5); list-style: none; margin: 0; padding: 0; }
-  .foot-links a { color: var(--muted); }
-  .foot-links a:hover { color: var(--ink); }
-  .footer__legal { margin-top: var(--s-6); }
-  .footer__note { max-width: 72ch; }
-</style>
+<link href="https://fonts.googleapis.com/css2?family=Alegreya+Sans:wght@400;700&family=Marcellus&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/site.css">
 </head>
 <body>
+<a class="skip" href="#top">Skip to content</a>
 
-<header class="nav">
-  <div class="wrap nav__bar">
-    <a class="skip-link" href="#top">Skip to content</a>
-    <a class="nav__logo" href="#top"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M14 10h36a8 8 0 0 1 8 8v20a8 8 0 0 1-8 8H28l-12 11 2-11h-4a8 8 0 0 1-8-8V18a8 8 0 0 1 8-8z" fill="#141008" stroke="#f8c23a" stroke-width="4" stroke-linejoin="round"/><path d="M28.6 17h6.8l-1.2 15h-4.4z" fill="#f8c23a"/><circle cx="32" cy="38.5" r="3.6" fill="#f8c23a"/></svg>Quest To Speech</a>
-    <div class="nav__actions">
-      <a class="btn btn--primary" href="#install">Install</a>
-    </div>
+<header class="top">
+  <div class="wrap">
+    <a class="logo" href="#top"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M14 10h36a8 8 0 0 1 8 8v20a8 8 0 0 1-8 8H28l-12 11 2-11h-4a8 8 0 0 1-8-8V18a8 8 0 0 1 8-8z" fill="#141008" stroke="#f8c23a" stroke-width="4" stroke-linejoin="round"/><path d="M28.6 17h6.8l-1.2 15h-4.4z" fill="#f8c23a"/><circle cx="32" cy="38.5" r="3.6" fill="#f8c23a"/></svg>Quest To Speech</a>
+    <nav aria-label="Page">
+      <a href="#video">Video</a>
+      <a href="#faq">Questions</a>
+      <a class="btn" href="#install">Install</a>
+    </nav>
   </div>
 </header>
 
 <main id="top">
-  <section class="hero" data-enter aria-labelledby="hero-h">
-    <div class="wrap"><div class="col hero__text">
-      <h1 id="hero-h">A WoW addon that reads every quest aloud</h1>
-      <p class="hero__lead">With Quest To Speech (QTS), quest givers speak their quest text and gossip in a voice for their race and sex, and call you by your name and class. Named characters get their own voices. Free, in English, for Retail, Classic and WoW Forever on Windows and Linux.</p>
-      <div class="hero__media video">
-        <iframe src="https://www.youtube-nocookie.com/embed/C8Ks0S5hDUU?rel=0" title="Quest To Speech video" allow="encrypted-media; picture-in-picture; fullscreen" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+  <section class="hero" aria-labelledby="hero-h">
+    <div class="wrap">
+      <div>
+        <h1 id="hero-h">A WoW addon that reads every quest aloud</h1>
+        <p class="lead">With Quest To Speech (QTS), quest givers speak their quest text and gossip in a voice for their race and sex, and call you by your name and class. There are over 300 voices, and named characters get their own. Free, in English, for Retail, Classic and WoW Forever on Windows and Linux.</p>
+        <fieldset class="who" aria-describedby="who-note">
+          <legend>Pick a quest giver</legend>
+          <p id="who-note">Press a button to hear a small sample of the voices.</p>
+          <ul>
+            <li><button class="race" type="button" data-voice="troll" aria-pressed="true">Troll</button></li>
+            <li><button class="race" type="button" data-voice="nightelf" aria-pressed="false">Night elf</button></li>
+            <li><button class="race" type="button" data-voice="dwarf" aria-pressed="false">Dwarf</button></li>
+            <li><button class="race" type="button" data-voice="goblin" aria-pressed="false">Goblin</button></li>
+            <li><button class="race" type="button" data-voice="tauren" aria-pressed="false">Tauren</button></li>
+            <li><button class="race" type="button" data-voice="orc" aria-pressed="false">Orc</button></li>
+            <li><button class="race" type="button" data-voice="draenei" aria-pressed="false">Draenei</button></li>
+            <li><button class="race" type="button" data-voice="spirithealer" aria-pressed="false">Spirit Healer</button></li>
+          </ul>
+        </fieldset>
       </div>
-    </div></div>
+
+      <div class="quest" id="quest">
+        <div class="quest__head">
+          <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M14 10h36a8 8 0 0 1 8 8v20a8 8 0 0 1-8 8H28l-12 11 2-11h-4a8 8 0 0 1-8-8V18a8 8 0 0 1 8-8z" fill="#2b1507"/><path d="M28.6 17h6.8l-1.2 15h-4.4z" fill="#ffcd45"/><circle cx="32" cy="38.5" r="3.6" fill="#ffcd45"/><path class="wave" d="M65 20q6 8 0 16"/><path class="wave" d="M73 14q10 14 0 28"/></svg>
+          <div>
+            <h2 id="quest-title">The Spirits Speak Up</h2>
+            <p class="quest__by">Read by the <span id="reader">troll</span>, in a voice from QTS</p>
+          </div>
+        </div>
+        <p class="quest__text" id="quest-text">Come sit with me, hunter. For years the quest givers stood here, moving their lips without a sound. Now the spirits have given us our voices back. So close your eyes, rest your feet, and let me do the reading.</p>
+        <h3>Objectives</h3>
+        <ol class="goals">
+          <li><a href="#addon"><span class="key" aria-hidden="true">1</span><svg viewBox="0 0 12 28" aria-hidden="true"><path d="M1.6 1h8.8L8.2 18H3.8z"/><circle cx="6" cy="24" r="3.2"/></svg>Install the addon</a></li>
+          <li><a href="#engine"><span class="key" aria-hidden="true">2</span><svg viewBox="0 0 12 28" aria-hidden="true"><path d="M1.6 1h8.8L8.2 18H3.8z"/><circle cx="6" cy="24" r="3.2"/></svg>Install the voice engine</a></li>
+        </ol>
+        <button class="btn" type="button" id="read">Read aloud</button>
+      </div>
+    </div>
+    <svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="torn" x="-3%" y="-3%" width="106%" height="106%"><feTurbulence type="fractalNoise" baseFrequency=".022 .03" numOctaves="4" seed="11"/><feDisplacementMap in="SourceGraphic" scale="15" xChannelSelector="R" yChannelSelector="G"/></filter><filter id="torn-bar" x="-3%" y="-15%" width="106%" height="130%"><feTurbulence type="fractalNoise" baseFrequency=".09 .12" numOctaves="3" seed="4"/><feDisplacementMap in="SourceGraphic" scale="8" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
   </section>
 
-  <section class="section" id="install" aria-labelledby="install-h">
+  <section class="film" id="video" aria-labelledby="video-h">
+    <div class="wrap">
+      <h2 id="video-h">Hear it in the game</h2>
+      <a class="film__frame" id="film" href="https://www.youtube.com/watch?v=C8Ks0S5hDUU"><img src="share.jpg" width="1280" height="720" loading="lazy" alt="The Lich King speaks beside his quest text, the word he is saying lit in red."><span class="btn film__play">Play the video</span></a>
+    </div>
+  </section>
+
+  <section class="install" id="install" aria-labelledby="install-h">
     <div class="wrap"><div class="col">
       <h2 id="install-h">Install both parts</h2>
-      <p class="need"><b>The addon makes no sound on its own.</b> The voice engine does the speaking: without it you won't hear anything. Install the engine once and the addon uses it in Retail, Classic and WoW Forever.</p>
-      <ol class="parts">
-        <li><span class="step-num">1</span><b>The addon</b><p>Picks a voice for each NPC and sends it the lines. Type /qts in game for the settings.</p><a class="btn btn--primary" href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">Get it on CurseForge</a></li>
-        <li><span class="step-num">2</span><b>The QTS voice engine <span class="tag">Required</span></b><p>Speaks the lines on your PC, for every WoW version. It runs on your processor (CPU) and doesn't need a graphics card. Close WoW, then run the setup: it downloads the voices once, about 2&nbsp;GB.</p><div class="btn-row"><a class="btn btn--primary" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">Download for Windows</a><a class="btn btn--secondary" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Linux.zip">Download for Linux</a></div></li>
+      <p><b>The addon makes no sound on its own.</b> The voice engine does the speaking: without it you won't hear anything. Install the engine once and the addon uses it in Retail, Classic and WoW Forever.</p>
+      <ol class="steps">
+        <li id="addon"><span class="steps__n" aria-hidden="true">1</span>
+          <h3>The addon</h3>
+          <p>Picks a voice for each NPC and sends it the lines. Type <code>/qts</code> in game for the settings.</p>
+          <div class="btns"><a class="btn" href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">Get it on CurseForge</a></div>
+        </li>
+        <li id="engine"><span class="steps__n" aria-hidden="true">2</span>
+          <h3>The QTS voice engine (required)</h3>
+          <p>Speaks the lines on your PC, for every WoW version. It runs on your processor (CPU) and doesn't need a graphics card. Close WoW, then run the setup: it downloads the voices once, about 2&nbsp;GB.</p>
+          <div class="btns"><a class="btn" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">Download for Windows</a><a class="btn btn--quiet" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Linux.zip">Download for Linux</a></div>
+          <div class="note">
+            <h4>Windows may say "Windows protected your PC" when you run the setup</h4>
+            <p>The setup is signed, but Windows also warns about files that few people have downloaded yet. Click <b>More info</b>, then <b>Run anyway</b>.</p>
+            <p>The voice engine is open source: anyone can <a href="https://github.com/androosio/quest-to-speech-engine">read its code on GitHub</a> and audit it. The voice models it downloads come from <a href="https://huggingface.co/androosio/quest-to-speech-voices">Hugging Face</a>.</p>
+          </div>
+          <div class="note" id="linux">
+            <h4>On Linux, the voices go into the same Wine or Proton prefix as WoW</h4>
+            <p>Close WoW and Battle.net, unzip the Linux download, open a terminal in its folder and run <code>bash install.sh</code>. It finds the prefix WoW is installed in (Steam, Lutris, Heroic, Faugus, umu-launcher or plain Wine), installs the voice engine there and downloads the voices.</p>
+            <p>It needs Proton 10 or Wine 10, or newer. The <a href="https://github.com/androosio/quest-to-speech-engine/blob/main/wine/README.md">Linux notes</a> have the options and what to check when nothing speaks.</p>
+          </div>
+        </li>
       </ol>
-      <div class="warn">
-        <p><b>Windows may say "Windows protected your PC" when you run the setup.</b> The setup is signed, but Windows also warns about files that few people have downloaded yet. Click <b>More info</b>, then <b>Run anyway</b>.</p>
-        <p>The voice engine is open source: anyone can <a class="link" href="https://github.com/androosio/quest-to-speech-engine">read its code on GitHub</a> and audit it. The voice models it downloads come from <a class="link" href="https://huggingface.co/androosio/quest-to-speech-voices">Hugging Face</a>.</p>
-      </div>
-      <div class="warn" id="linux">
-        <p><b>On Linux, the voices go into the same Wine or Proton prefix as WoW.</b> Close WoW and Battle.net, unzip the Linux download, open a terminal in its folder and run <code>bash install.sh</code>. It finds the prefix WoW is installed in (Steam, Lutris, Heroic, Faugus, umu-launcher or plain Wine), installs the voice engine there and downloads the voices.</p>
-        <p>It needs Proton 10 or Wine 10, or newer. The <a class="link" href="https://github.com/androosio/quest-to-speech-engine/blob/main/wine/README.md">Linux notes</a> have the options and what to check when nothing speaks.</p>
-      </div>
-      <div class="rec">
-        <h3>Highly recommended: DialogueUI</h3>
-        <p><a class="link" href="https://www.curseforge.com/wow/addons/dialogueui">DialogueUI</a> is a separate free addon that replaces the quest and gossip windows with a full-screen conversation view. Quest To Speech works without it, but together they're better:</p>
-        <ul>
-          <li><b>Follow along as it reads.</b> The word being spoken lights up in DialogueUI's window, karaoke style, or the whole sentence is tinted with its word lit.</li>
-          <li><b>One clean view.</b> QTS's speaker window steps aside while DialogueUI's quest window is open, and the voice reads on.</li>
-          <li><b>A matching look.</b> The speaker window takes on DialogueUI's theme.</li>
-        </ul>
-        <a class="btn btn--secondary" href="https://www.curseforge.com/wow/addons/dialogueui">Get DialogueUI on CurseForge</a>
-      </div>
     </div></div>
   </section>
 
-  <section class="section" id="faq" aria-labelledby="faq-h">
+  <section class="pair" aria-labelledby="pair-h">
+    <div class="wrap"><div class="col">
+      <h2 id="pair-h">Highly recommended: DialogueUI</h2>
+      <p><a href="https://www.curseforge.com/wow/addons/dialogueui">DialogueUI</a> is a separate free addon that replaces the quest and gossip windows with a full-screen conversation view. Quest To Speech works without it, but together they're better:</p>
+      <ul>
+        <li><b>Follow along as it reads.</b> The word being spoken lights up in DialogueUI's window, karaoke style, or the whole sentence is tinted with its word lit.</li>
+        <li><b>One clean view.</b> QTS's speaker window steps aside while DialogueUI's quest window is open, and the voice reads on.</li>
+        <li><b>A matching look.</b> The speaker window takes on DialogueUI's theme.</li>
+      </ul>
+      <a class="btn btn--quiet" href="https://www.curseforge.com/wow/addons/dialogueui">Get DialogueUI on CurseForge</a>
+    </div></div>
+  </section>
+
+  <section class="faq" id="faq" aria-labelledby="faq-h">
     <div class="wrap"><div class="col">
       <h2 id="faq-h">Questions</h2>
-      <div class="faq">
-        <div class="faq__item"><h3>I installed the addon and the voice engine but still hear nothing. Why?</h3><p>Check these in order. The commands that start with <code>/</code> are typed in WoW's chat box: press Enter in game, type the command, press Enter again.</p>
-          <ul>
+      <h3>No sound</h3>
+      <details open>
+        <summary><h4>I installed the addon and the voice engine but still hear nothing. Why?</h4></summary>
+        <div class="answer"><p>Check these in order. The commands that start with <code>/</code> are typed in WoW's chat box: press Enter in game, type the command, press Enter again.</p>
+            <ol>
             <li><b>Start WoW again.</b> Close it completely after installing the voice engine: <code>/reload</code> isn't enough.</li>
             <li><b>Update the addon.</b> Before version 1.6.1, nothing was read on a PC that had been switched on for more than about 25 days.</li>
             <li><b>Check WoW's sound.</b> In Options, then Audio, sound and <b>Dialog</b> have to be on and the master volume up: the voices follow it, so at 10% they are very quiet. The addon's welcome screen checks this and the voice engine for you, and plays a test line: type <code>/qts welcome</code> in WoW's chat.</li>
             <li><b>Check the Windows sound device.</b> The voices play through the Windows default sound device, not the one chosen in WoW's sound settings. If you chose your speakers or headphones only in WoW, make them the Windows default device as well.</li>
             <li><b>Check the game's language.</b> The addon reads only on an English client, unless you type <code>/qts english</code> in WoW's chat.</li>
             <li><b>Try a line.</b> Type <code>/qts test</code> in WoW's chat. If a box says the addon needs its voice engine, WoW doesn't see the voices: run the voice engine setup again with WoW closed and let it finish downloading them. Some antivirus programs block that download.</li>
-            <li><b>Send us the report.</b> Type <code>/qts diag</code> in WoW's chat. It shows what the addon sees and what that points to. Copy it into an <a class="link" href="https://github.com/androosio/quest-to-speech-engine/issues">issue on GitHub</a> or a comment on the <a class="link" href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">addon's CurseForge page</a>.</li>
-          </ul>
-        </div>
-        <div class="faq__item"><h3>I installed the addon but hear nothing. Why?</h3><p>The voice engine is missing. Close WoW, run the <a class="link" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">voice engine setup</a>, then start WoW again. On Linux, run <code>bash install.sh</code> from the <a class="link" href="#linux">Linux download</a> instead.</p></div>
-        <div class="faq__item"><h3>Why does the voice engine need its own setup? Why isn't it on CurseForge?</h3><p>An addon can't make new voices by itself. WoW addons are scripts that run inside the game, and WoW doesn't let them start programs or add anything to your PC. They can only ask WoW to read a line with a voice that Windows already has. So the QTS voices have to be installed in Windows, and that takes a setup.</p><p>CurseForge is for the addon itself: it doesn't accept programs such as <code>.exe</code> files, and its app only puts addons into WoW's folder. You run the setup once, and after that the addon updates through CurseForge like any other.</p></div>
-        <div class="faq__item"><h3>Is the voice engine safe?</h3><p>Windows or your antivirus may warn you about the setup. It is signed with a certificate Windows recognises, but Windows also warns about files that few people have downloaded yet. That warning is not about anything found in the file. Some antivirus scanners may also flag it because it downloads the voices from Hugging Face. Being open source, the engine can be audited, or <a class="link" href="https://github.com/androosio/quest-to-speech-engine">built from its code</a> yourself. If you'd rather not run the setup, you can <a class="link" href="https://github.com/androosio/quest-to-speech-engine#installing-without-the-setup">install without it</a>: a PowerShell script you can read first downloads the voices, checks each file, and signs the engine with a certificate made on your own PC.</p></div>
-        <div class="faq__item"><h3>Why don't I just use Spoken?</h3><p>Spoken is a good addon that plays voice lines recorded in advance. QTS makes each line on your PC when you open the quest, and that brings a few things:</p>
-          <ul>
+            <li><b>Send us the report.</b> Type <code>/qts diag</code> in WoW's chat. It shows what the addon sees and what that points to. Copy it into an <a href="https://github.com/androosio/quest-to-speech-engine/issues">issue on GitHub</a> or a comment on the <a href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">addon's CurseForge page</a>.</li>
+            </ol></div>
+      </details>
+      <details>
+        <summary><h4>I installed the addon but hear nothing. Why?</h4></summary>
+        <div class="answer"><p>The voice engine is missing. Close WoW, run the <a href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">voice engine setup</a>, then start WoW again. On Linux, run <code>bash install.sh</code> from the <a href="#linux">Linux download</a> instead.</p></div>
+      </details>
+      <h3>Before you install</h3>
+      <details>
+        <summary><h4>Why does the voice engine need its own setup? Why isn't it on CurseForge?</h4></summary>
+        <div class="answer"><p>An addon can't make new voices by itself. WoW addons are scripts that run inside the game, and WoW doesn't let them start programs or add anything to your PC. They can only ask WoW to read a line with a voice that Windows already has. So the QTS voices have to be installed in Windows, and that takes a setup.</p><p>CurseForge is for the addon itself: it doesn't accept programs such as <code>.exe</code> files, and its app only puts addons into WoW's folder. You run the setup once, and after that the addon updates through CurseForge like any other.</p></div>
+      </details>
+      <details>
+        <summary><h4>Is the voice engine safe?</h4></summary>
+        <div class="answer"><p>Windows or your antivirus may warn you about the setup. It is signed with a certificate Windows recognises, but Windows also warns about files that few people have downloaded yet. That warning is not about anything found in the file. Some antivirus scanners may also flag it because it downloads the voices from Hugging Face. Being open source, the engine can be audited, or <a href="https://github.com/androosio/quest-to-speech-engine">built from its code</a> yourself. If you'd rather not run the setup, you can <a href="https://github.com/androosio/quest-to-speech-engine#installing-without-the-setup">install without it</a>: a PowerShell script you can read first downloads the voices, checks each file, and signs the engine with a certificate made on your own PC.</p></div>
+      </details>
+      <details>
+        <summary><h4>Why don't I just use Spoken?</h4></summary>
+        <div class="answer"><p>Spoken is a good addon that plays voice lines recorded in advance. QTS makes each line on your PC when you open the quest, and that brings a few things:</p>
+            <ul>
             <li><b>New quests just work.</b> When Blizzard adds a quest, it's spoken the day it comes out. Nothing needs to be recorded first.</li>
             <li><b>NPCs talk to you.</b> They say your name and your class, where a recording has to fall back on "adventurer".</li>
             <li><b>Fixes are a line of text.</b> A recorded line that's said wrong has to be made again and downloaded again. In QTS, a wrong word is fixed in a text file.</li>
             <li><b>One download, whatever the quest count.</b> Retail has tens of thousands of quests, and recordings of them all add up to a lot of audio, with more after every patch. QTS downloads its voices once and they cover every quest.</li>
-          </ul></div>
-        <div class="faq__item"><h3>Can it run beside Spoken or Spoken Players?</h3><p>Spoken Players reads other players' chat, so the two get along. Spoken and QTS both read quests: use one of them, or each line plays twice.</p></div>
-        <div class="faq__item"><h3>Does it speak other languages?</h3><p>No. The voice models were trained on English speech only, so QTS is for the English game client.</p></div>
-        <div class="faq__item"><h3>What do the addon and the voices cost?</h3><p>Nothing. The addon and the engine are free software under the GPL-3.0; the voices are free for non-commercial use.</p></div>
-        <div class="faq__item"><h3>How much memory do the voices take?</h3><p>Each voice in use takes about 200&nbsp;MB of memory and is unloaded after 15 idle minutes.</p></div>
-        <div class="faq__item"><h3>How do I change how loud the voices are?</h3><p>Use the addon's Volume setting (or <code>/qts volume</code> in WoW's chat). The voices also follow WoW's master volume, and go silent when you turn the game's sound or <b>Dialog</b> off. To set their volume on its own, untick <b>Follow the game's volume</b> in the addon's settings.</p><p>WoW's sound device setting doesn't affect them. The voice engine plays the voices itself, through the Windows default sound device (on Linux, your system's default output), because WoW would play them at a lower quality.</p></div>
-        <div class="faq__item"><h3>Why do the voices rush, or wait a long time between sentences?</h3><p>Both come from <b>Dialog</b> in WoW's sound settings (Options, then Audio), because WoW then doesn't tell the addon properly when a sentence starts or ends. With the Dialog volume at 0, the voices hurry from one sentence to the next. With Dialog turned off and <b>Follow the game's volume</b> unticked, there is a long wait before each sentence. Turn Dialog on and its volume above 0.</p></div>
-        <div class="faq__item"><h3>Can I stop the game's own voice acting from talking over a quest?</h3><p>Yes. Tick <b>Silence the game's NPC voices</b> in the addon's settings (<code>/qts</code>). It turns WoW's Dialog volume down to just above 0 and puts it back when you untick it. It silences all of the game's voice acting, bosses and cutscenes included.</p></div>
-        <div class="faq__item"><h3>Can I change an NPC's voice?</h3><p>Yes. Target the NPC and type <code>/qts pick</code> in WoW's chat. Click a voice to hear it, then <b>Use this voice</b> to keep it for that NPC. <b>Reset to default</b> undoes it.</p></div>
-        <div class="faq__item"><h3>How do I update?</h3><p>The addon updates through CurseForge. For the voice engine, close WoW, then download and run the latest setup again (on Linux, the latest Linux download). It keeps the voices you have and downloads only those that changed. The addon tells you in game when your voice engine or voices are too old for it.</p></div>
-        <div class="faq__item"><h3>Can I stream or record the voices with OBS?</h3><p>Yes. The voices play from inside WoW, so OBS picks them up with the game's audio, whether you capture the game, WoW's application audio or your desktop audio.</p></div>
-        <div class="faq__item"><h3>Does the voice engine work on Linux or Mac?</h3><p>On Linux, yes. WoW runs there through Wine or Proton, and the <a class="link" href="#linux">Linux download</a> installs the same voice engine and voices into WoW's prefix. It needs Proton 10 or Wine 10, or newer, and was tested with WoW on CachyOS and on a Steam Deck, through Proton. On a Mac, no: the voice engine is a Windows speech engine.</p></div>
-      </div>
-      <p class="muted">Something else, a wrong voice or a name said wrong? <a class="link" href="https://github.com/androosio/quest-to-speech-engine/issues">Tell us on GitHub</a>.</p>
+            </ul></div>
+      </details>
+      <details>
+        <summary><h4>Can it run beside Spoken or Spoken Players?</h4></summary>
+        <div class="answer"><p>Spoken Players reads other players' chat, so the two get along. Spoken and QTS both read quests: use one of them, or each line plays twice.</p></div>
+      </details>
+      <details>
+        <summary><h4>Does it speak other languages?</h4></summary>
+        <div class="answer"><p>No. The voice models were trained on English speech only, so QTS is for the English game client.</p></div>
+      </details>
+      <details>
+        <summary><h4>What do the addon and the voices cost?</h4></summary>
+        <div class="answer"><p>Nothing. The addon and the engine are free software under the GPL-3.0; the voices are free for non-commercial use.</p></div>
+      </details>
+      <details>
+        <summary><h4>How much memory do the voices take?</h4></summary>
+        <div class="answer"><p>Each voice in use takes about 200&nbsp;MB of memory and is unloaded after 15 idle minutes.</p></div>
+      </details>
+      <details>
+        <summary><h4>Does the voice engine work on Linux or Mac?</h4></summary>
+        <div class="answer"><p>On Linux, yes. WoW runs there through Wine or Proton, and the <a href="#linux">Linux download</a> installs the same voice engine and voices into WoW's prefix. It needs Proton 10 or Wine 10, or newer, and was tested with WoW on CachyOS and on a Steam Deck, through Proton. On a Mac, no: the voice engine is a Windows speech engine.</p></div>
+      </details>
+      <h3>Using it in game</h3>
+      <details>
+        <summary><h4>How do I change how loud the voices are?</h4></summary>
+        <div class="answer"><p>Use the addon's Volume setting (or <code>/qts volume</code> in WoW's chat). The voices also follow WoW's master volume, and go silent when you turn the game's sound or <b>Dialog</b> off. To set their volume on its own, untick <b>Follow the game's volume</b> in the addon's settings.</p><p>WoW's sound device setting doesn't affect them. The voice engine plays the voices itself, through the Windows default sound device (on Linux, your system's default output), because WoW would play them at a lower quality.</p></div>
+      </details>
+      <details>
+        <summary><h4>Why do the voices rush, or wait a long time between sentences?</h4></summary>
+        <div class="answer"><p>Both come from <b>Dialog</b> in WoW's sound settings (Options, then Audio), because WoW then doesn't tell the addon properly when a sentence starts or ends. With the Dialog volume at 0, the voices hurry from one sentence to the next. With Dialog turned off and <b>Follow the game's volume</b> unticked, there is a long wait before each sentence. Turn Dialog on and its volume above 0.</p></div>
+      </details>
+      <details>
+        <summary><h4>Can I stop the game's own voice acting from talking over a quest?</h4></summary>
+        <div class="answer"><p>Yes. Tick <b>Silence the game's NPC voices</b> in the addon's settings (<code>/qts</code>). It turns WoW's Dialog volume down to just above 0 and puts it back when you untick it. It silences all of the game's voice acting, bosses and cutscenes included.</p></div>
+      </details>
+      <details>
+        <summary><h4>Can I change an NPC's voice?</h4></summary>
+        <div class="answer"><p>Yes. Target the NPC and type <code>/qts pick</code> in WoW's chat. Click a voice to hear it, then <b>Use this voice</b> to keep it for that NPC. <b>Reset to default</b> undoes it.</p></div>
+      </details>
+      <details>
+        <summary><h4>How do I update?</h4></summary>
+        <div class="answer"><p>The addon updates through CurseForge. For the voice engine, close WoW, then download and run the latest setup again (on Linux, the latest Linux download). It keeps the voices you have and downloads only those that changed. The addon tells you in game when your voice engine or voices are too old for it.</p></div>
+      </details>
+      <details>
+        <summary><h4>Can I stream or record the voices with OBS?</h4></summary>
+        <div class="answer"><p>Yes. The voices play from inside WoW, so OBS picks them up with the game's audio, whether you capture the game, WoW's application audio or your desktop audio.</p></div>
+      </details>
+      <p class="more">Something else, a wrong voice or a name said wrong? <a href="https://github.com/androosio/quest-to-speech-engine/issues">Tell us on GitHub</a>.</p>
     </div></div>
   </section>
 </main>
 
-<footer class="footer closing" id="contact" aria-labelledby="close-h">
+<footer class="end" id="contact">
   <div class="wrap"><div class="col">
-    <div class="closing__cta">
-      <div class="section-head">
-        <h2 id="close-h">Install QTS: the addon and the voice engine</h2>
-        <p>The addon picks the voices; the engine speaks them. You need both, and both are free. One engine install covers every WoW version.</p>
-      </div>
-      <div class="btn-row"><a class="btn btn--primary" href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">Get it on CurseForge</a><a class="btn btn--primary" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">Voice engine for Windows</a><a class="btn btn--secondary" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Linux.zip">Voice engine for Linux</a></div>
-    </div>
-    <div class="closing__links">
-      <div class="foot-row">
-        <a class="nav__logo" href="#top"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M14 10h36a8 8 0 0 1 8 8v20a8 8 0 0 1-8 8H28l-12 11 2-11h-4a8 8 0 0 1-8-8V18a8 8 0 0 1 8-8z" fill="#141008" stroke="#f8c23a" stroke-width="4" stroke-linejoin="round"/><path d="M28.6 17h6.8l-1.2 15h-4.4z" fill="#f8c23a"/><circle cx="32" cy="38.5" r="3.6" fill="#f8c23a"/></svg>Quest To Speech</a>
-        <ul class="foot-links">
-          <li><a href="https://www.curseforge.com/wow/addons/quest-to-speech-qts/files">Addon versions</a></li>
-          <li><a href="https://github.com/androosio/quest-to-speech-engine/releases">Engine releases</a></li>
-          <li><a href="https://github.com/androosio/quest-to-speech-engine">Source code</a></li>
-          <li><a href="https://huggingface.co/androosio/quest-to-speech-voices">Voice models</a></li>
-          <li><a href="https://www.youtube.com/watch?v=C8Ks0S5hDUU">Video</a></li>
-          <li><a href="https://github.com/androosio/quest-to-speech-engine/issues">Report a problem</a></li>
-        </ul>
-      </div>
-      <div class="footer__legal">
-        <p class="footer__note">&copy; 2026 Quest To Speech. All voices are synthesised by AI (StyleTTS2, Breeze TTS), derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only; Breeze TTS 2 is licensed under the BreezeBlue Research and Non-Commercial License Agreement, Copyright &copy; 2026 RESONIA, INC. Not affiliated with Blizzard Entertainment; World of Warcraft is a trademark of Blizzard Entertainment, Inc.</p>
-      </div>
-    </div>
+    <h2>Install QTS: the addon and the voice engine</h2>
+    <p>The addon picks the voices; the engine speaks them. You need both, and both are free. One engine install covers every WoW version.</p>
+    <div class="btns"><a class="btn" href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">Get it on CurseForge</a><a class="btn" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">Voice engine for Windows</a><a class="btn btn--quiet" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Linux.zip">Voice engine for Linux</a></div>
+    <ul>
+      <li><a href="https://www.curseforge.com/wow/addons/quest-to-speech-qts/files">Addon versions</a></li>
+      <li><a href="https://github.com/androosio/quest-to-speech-engine/releases">Engine releases</a></li>
+      <li><a href="https://github.com/androosio/quest-to-speech-engine">Source code</a></li>
+      <li><a href="https://huggingface.co/androosio/quest-to-speech-voices">Voice models</a></li>
+      <li><a href="https://www.youtube.com/watch?v=C8Ks0S5hDUU">Video</a></li>
+      <li><a href="https://github.com/androosio/quest-to-speech-engine/issues">Report a problem</a></li>
+    </ul>
+    <p class="legal">&copy; 2026 Quest To Speech. All voices are synthesised by AI (StyleTTS2, Breeze TTS), derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only; Breeze TTS 2 is licensed under the BreezeBlue Research and Non-Commercial License Agreement, Copyright &copy; 2026 RESONIA, INC. Not affiliated with Blizzard Entertainment; World of Warcraft is a trademark of Blizzard Entertainment, Inc.</p>
   </div></div>
 </footer>
 
-<nav class="actionbar" aria-label="Quick actions">
-  <a class="btn btn--primary" href="#install">Install</a>
-</nav>
-
-<script type="module" src="assets/system.js"></script>
-<script type="module" src="assets/motion/motion.js"></script>
-<script type="module" src="assets/layout/layout.js"></script>
+<script src="assets/site.js" defer></script>
 </body>
 </html>
