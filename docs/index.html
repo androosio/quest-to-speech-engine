@@ -157,6 +157,16 @@
         <div class="answer"><p>Windows or your antivirus may warn you about the setup. It is signed with a certificate Windows recognises, but Windows also warns about files that few people have downloaded yet. That warning is not about anything found in the file. Some antivirus scanners may also flag it because it downloads the voices from Hugging Face. Being open source, the engine can be audited, or <a href="https://github.com/androosio/quest-to-speech-engine">built from its code</a> yourself. If you'd rather not run the setup, you can <a href="https://github.com/androosio/quest-to-speech-engine#installing-without-the-setup">install without it</a>: a PowerShell script you can read first downloads the voices, checks each file, and signs the engine with a certificate made on your own PC.</p></div>
       </details>
       <details>
+        <summary><h4>What does the voice engine setup put on my PC?</h4></summary>
+        <div class="answer"><p>Three things:</p>
+            <ul>
+            <li><b>One folder</b> with the engine and the voices: <code>C:\Program Files\Quest To Speech</code>, unless you choose another. The voices are about 2&nbsp;GB, downloaded from Hugging Face during the setup.</li>
+            <li><b>The voices in Windows' list of text-to-speech voices</b>, named "StyleTTS2&nbsp;…". That list is where WoW finds them.</li>
+            <li><b>An entry in Windows' installed apps</b>, "Quest To Speech StyleTTS2 Voices", which removes all of it again.</li>
+            </ul>
+            <p>Nothing runs in the background or starts with Windows. The engine isn't a program of its own: WoW loads it to read a line, and it stops when WoW closes. It never goes online; only the setup does, to download the voices. The setup adds no certificates to your PC. The engine keeps a small log of what it did in your user folder, which uninstalling removes too.</p></div>
+      </details>
+      <details>
         <summary><h4>Why don't I just use Spoken?</h4></summary>
         <div class="answer"><p>Spoken is a good addon that plays voice lines recorded in advance. QTS makes each line on your PC when you open the quest, and that brings a few things:</p>
             <ul>
