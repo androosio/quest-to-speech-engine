@@ -96,7 +96,7 @@
         </li>
         <li id="engine"><span class="steps__n" aria-hidden="true">2</span>
           <h3>The QTS voice engine (required)</h3>
-          <p>Speaks the lines on your PC, for every WoW version. It runs on your processor (CPU) and doesn't need a graphics card. Close WoW, then run the setup: it downloads the voices once, about 2&nbsp;GB.</p>
+          <p>Speaks the lines on your PC, for every WoW version. It runs on your processor (CPU) and doesn't need a graphics card. Close WoW, then run the setup: it downloads the voices once, about 2&nbsp;GB. There is no Mac version.</p>
           <div class="btns"><a class="btn" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">Download for Windows</a><a class="btn btn--quiet" href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Linux.zip">Download for Linux</a></div>
           <div class="note">
             <h4>Windows may say "Windows protected your PC" when you run the setup</h4>
@@ -106,7 +106,7 @@
           <div class="note" id="linux">
             <h4>On Linux, the voices go into the same Wine or Proton prefix as WoW</h4>
             <p>Close WoW and Battle.net, unzip the Linux download, open a terminal in its folder and run <code>bash install.sh</code>. It finds the prefix WoW is installed in (Steam, Lutris, Heroic, Faugus, umu-launcher or plain Wine), installs the voice engine there and downloads the voices.</p>
-            <p>It needs Proton 10 or Wine 10, or newer. The <a href="https://github.com/androosio/quest-to-speech-engine/blob/main/wine/README.md">Linux notes</a> have the options and what to check when nothing speaks.</p>
+            <p>It needs Proton 10 or Wine 10, or newer, and was tested on CachyOS and on a Steam Deck. The <a href="https://github.com/androosio/quest-to-speech-engine/blob/main/wine/README.md">Linux notes</a> have the options and what to check when nothing speaks.</p>
           </div>
         </li>
       </ol>
@@ -131,72 +131,64 @@
       <h2 id="faq-h">Questions</h2>
       <h3>No sound</h3>
       <details open>
-        <summary><h4>I installed the addon and the voice engine but still hear nothing. Why?</h4></summary>
-        <div class="answer"><p>Check these in order. The commands that start with <code>/</code> are typed in WoW's chat box: press Enter in game, type the command, press Enter again.</p>
+        <summary><h4>I hear nothing. Why?</h4></summary>
+        <div class="answer"><p>Check these in order. Commands that start with <code>/</code> go in WoW's chat box.</p>
             <ol>
+            <li><b>Install the voice engine</b>, if you haven't: the addon can't speak without it. Close WoW and run the <a href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">voice engine setup</a> (on Linux, <code>bash install.sh</code> from the Linux download).</li>
             <li><b>Start WoW again.</b> Close it completely after installing the voice engine: <code>/reload</code> isn't enough.</li>
-            <li><b>Update the addon.</b> Before version 1.6.1, nothing was read on a PC that had been switched on for more than about 25 days.</li>
-            <li><b>Check WoW's sound.</b> In Options, then Audio, sound and <b>Dialog</b> have to be on and the master volume up: the voices follow it, so at 10% they are very quiet. The addon's welcome screen checks this and the voice engine for you, and plays a test line: type <code>/qts welcome</code> in WoW's chat.</li>
-            <li><b>Check the Windows sound device.</b> The voices play through the Windows default sound device, not the one chosen in WoW's sound settings. If you chose your speakers or headphones only in WoW, make them the Windows default device as well.</li>
-            <li><b>Check the game's language.</b> The addon reads only on an English client, unless you type <code>/qts english</code> in WoW's chat.</li>
-            <li><b>Try a line.</b> Type <code>/qts test</code> in WoW's chat. If a box says the addon needs its voice engine, WoW doesn't see the voices: run the voice engine setup again with WoW closed and let it finish downloading them. Some antivirus programs block that download.</li>
-            <li><b>Send us the report.</b> Type <code>/qts diag</code> in WoW's chat. It shows what the addon sees and what that points to. Copy it into an <a href="https://github.com/androosio/quest-to-speech-engine/issues">issue on GitHub</a> or a comment on the <a href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">addon's CurseForge page</a>.</li>
+            <li><b>Update the addon.</b> Before version 1.6.1, nothing was read on a PC that had been on for more than about 25 days.</li>
+            <li><b>Check WoW's sound.</b> In Options, then Audio, sound and <b>Dialog</b> have to be on and the master volume up. <code>/qts welcome</code> checks this and the voice engine for you, and plays a test line.</li>
+            <li><b>Check the Windows sound device.</b> The voices play through the Windows default sound device, not the one chosen in WoW.</li>
+            <li><b>Check the game's language.</b> The addon reads only on an English client, unless you type <code>/qts english</code>.</li>
+            <li><b>Try a line.</b> Type <code>/qts test</code>. If a box says the addon needs its voice engine, run the setup again with WoW closed and let it finish downloading. Some antivirus programs block that download.</li>
+            <li><b>Send us the report.</b> <code>/qts diag</code> shows what the addon sees. Copy it into an <a href="https://github.com/androosio/quest-to-speech-engine/issues">issue on GitHub</a> or a comment on the <a href="https://www.curseforge.com/wow/addons/quest-to-speech-qts">addon's CurseForge page</a>.</li>
             </ol></div>
-      </details>
-      <details>
-        <summary><h4>I installed the addon but hear nothing. Why?</h4></summary>
-        <div class="answer"><p>The voice engine is missing. Close WoW, run the <a href="https://github.com/androosio/quest-to-speech-engine/releases/latest/download/QuestToSpeechVoices-Setup.exe">voice engine setup</a>, then start WoW again. On Linux, run <code>bash install.sh</code> from the <a href="#linux">Linux download</a> instead.</p></div>
       </details>
       <h3>Before you install</h3>
       <details>
-        <summary><h4>Why does the voice engine need its own setup? Why isn't it on CurseForge?</h4></summary>
-        <div class="answer"><p>An addon can't make new voices by itself. WoW addons are scripts that run inside the game, and WoW doesn't let them start programs or add anything to your PC. They can only ask WoW to read a line with a voice that Windows already has. So the QTS voices have to be installed in Windows, and that takes a setup.</p><p>CurseForge is for the addon itself: it doesn't accept programs such as <code>.exe</code> files, and its app only puts addons into WoW's folder. You run the setup once, and after that the addon updates through CurseForge like any other.</p></div>
+        <summary><h4>Why isn't the voice engine on CurseForge?</h4></summary>
+        <div class="answer"><p>WoW addons are scripts that run inside the game. They can't add anything to your PC, only ask WoW to read a line with a voice that Windows already has. So the QTS voices have to be installed in Windows, and that takes a setup.</p><p>CurseForge doesn't accept programs such as <code>.exe</code> files. You run the setup once, and after that the addon updates through CurseForge like any other.</p></div>
       </details>
       <details>
         <summary><h4>Is the voice engine safe?</h4></summary>
-        <div class="answer"><p>Windows or your antivirus may warn you about the setup. It is signed with a certificate Windows recognises, but Windows also warns about files that few people have downloaded yet. That warning is not about anything found in the file. Some antivirus scanners may also flag it because it downloads the voices from Hugging Face. Being open source, the engine can be audited, or <a href="https://github.com/androosio/quest-to-speech-engine">built from its code</a> yourself. If you'd rather not run the setup, you can <a href="https://github.com/androosio/quest-to-speech-engine#installing-without-the-setup">install without it</a>: a PowerShell script you can read first downloads the voices, checks each file, and signs the engine with a certificate made on your own PC.</p></div>
+        <div class="answer"><p>The setup is signed with a certificate Windows recognises, and the engine is open source: anyone can audit it or <a href="https://github.com/androosio/quest-to-speech-engine">build it from its code</a>.</p><p>Windows may still warn about the setup, as it does for any file that few people have downloaded yet, and some antivirus scanners flag it because it downloads the voices from Hugging Face. Neither warning is about anything found in the file. If you'd rather not run the setup, you can <a href="https://github.com/androosio/quest-to-speech-engine#installing-without-the-setup">install without it</a>, with a PowerShell script you can read first.</p></div>
       </details>
       <details>
-        <summary><h4>Why don't I just use Spoken?</h4></summary>
-        <div class="answer"><p>Spoken is a good addon that plays voice lines recorded in advance. QTS makes each line on your PC when you open the quest, and that brings a few things:</p>
+        <summary><h4>What does the setup put on my PC?</h4></summary>
+        <div class="answer"><p>Three things:</p>
             <ul>
-            <li><b>New quests just work.</b> When Blizzard adds a quest, it's spoken the day it comes out. Nothing needs to be recorded first.</li>
+            <li><b>One folder</b> with the engine and the voices, about 2&nbsp;GB: <code>C:\Program Files\Quest To Speech</code>, unless you choose another.</li>
+            <li><b>The voices in Windows' list of text-to-speech voices</b>, named "StyleTTS2&nbsp;…", which is where WoW finds them.</li>
+            <li><b>An entry in Windows' installed apps</b>, "Quest To Speech StyleTTS2 Voices", which removes all of it again.</li>
+            </ul>
+            <p>Nothing runs in the background or starts with Windows: WoW loads the engine to read a line, and it stops when WoW closes. The engine never goes online; only the setup does, to download the voices. No certificates are added to your PC. The engine keeps a small log file in your user folder.</p></div>
+      </details>
+      <details>
+        <summary><h4>Why not just use Spoken?</h4></summary>
+        <div class="answer"><p>Spoken is a good addon that plays voice lines recorded in advance. QTS makes each line on your PC when you open the quest:</p>
+            <ul>
+            <li><b>New quests just work.</b> A quest is spoken the day Blizzard adds it.</li>
             <li><b>NPCs talk to you.</b> They say your name and your class, where a recording has to fall back on "adventurer".</li>
-            <li><b>Fixes are a line of text.</b> A recorded line that's said wrong has to be made again and downloaded again. In QTS, a wrong word is fixed in a text file.</li>
-            <li><b>One download, whatever the quest count.</b> Retail has tens of thousands of quests, and recordings of them all add up to a lot of audio, with more after every patch. QTS downloads its voices once and they cover every quest.</li>
-            </ul></div>
-      </details>
-      <details>
-        <summary><h4>Can it run beside Spoken or Spoken Players?</h4></summary>
-        <div class="answer"><p>Spoken Players reads other players' chat, so the two get along. Spoken and QTS both read quests: use one of them, or each line plays twice.</p></div>
-      </details>
-      <details>
-        <summary><h4>Does it speak other languages?</h4></summary>
-        <div class="answer"><p>No. The voice models were trained on English speech only, so QTS is for the English game client.</p></div>
-      </details>
-      <details>
-        <summary><h4>What do the addon and the voices cost?</h4></summary>
-        <div class="answer"><p>Nothing. The addon and the engine are free software under the GPL-3.0; the voices are free for non-commercial use.</p></div>
+            <li><b>Fixes are a line of text.</b> A word said wrong is fixed in a text file, with no audio to make and download again.</li>
+            <li><b>One download.</b> Recordings of Retail's tens of thousands of quests add up, with more after every patch. QTS downloads its voices once and they cover every quest.</li>
+            </ul>
+            <p>Spoken and QTS both read quests, so use one of them, or each line plays twice. Spoken Players reads other players' chat, and runs happily beside QTS.</p></div>
       </details>
       <details>
         <summary><h4>How much memory do the voices take?</h4></summary>
-        <div class="answer"><p>Each voice in use takes about 200&nbsp;MB of memory and is unloaded after 15 idle minutes.</p></div>
-      </details>
-      <details>
-        <summary><h4>Does the voice engine work on Linux or Mac?</h4></summary>
-        <div class="answer"><p>On Linux, yes. WoW runs there through Wine or Proton, and the <a href="#linux">Linux download</a> installs the same voice engine and voices into WoW's prefix. It needs Proton 10 or Wine 10, or newer, and was tested with WoW on CachyOS and on a Steam Deck, through Proton. On a Mac, no: the voice engine is a Windows speech engine.</p></div>
+        <div class="answer"><p>Voices come in groups that share a model, such as all the human voices. Each model in use takes about 200&nbsp;MB of memory and is unloaded after 15 idle minutes. The engine never keeps more loaded than about a tenth of your PC's memory.</p></div>
       </details>
       <h3>Using it in game</h3>
       <details>
-        <summary><h4>How do I change how loud the voices are?</h4></summary>
-        <div class="answer"><p>Use the addon's Volume setting (or <code>/qts volume</code> in WoW's chat). The voices also follow WoW's master volume, and go silent when you turn the game's sound or <b>Dialog</b> off. To set their volume on its own, untick <b>Follow the game's volume</b> in the addon's settings.</p><p>WoW's sound device setting doesn't affect them. The voice engine plays the voices itself, through the Windows default sound device (on Linux, your system's default output), because WoW would play them at a lower quality.</p></div>
+        <summary><h4>How do I change the voices' volume?</h4></summary>
+        <div class="answer"><p>Use the addon's Volume setting (or <code>/qts volume</code>). The voices also follow WoW's master volume, and go silent when the game's sound or <b>Dialog</b> is off. To set their volume on its own, untick <b>Follow the game's volume</b> in the addon's settings.</p><p>WoW's sound device setting doesn't affect them: the voice engine plays them itself through the Windows default sound device (on Linux, your system's default output), because WoW would play them at a lower quality.</p></div>
       </details>
       <details>
-        <summary><h4>Why do the voices rush, or wait a long time between sentences?</h4></summary>
-        <div class="answer"><p>Both come from <b>Dialog</b> in WoW's sound settings (Options, then Audio), because WoW then doesn't tell the addon properly when a sentence starts or ends. With the Dialog volume at 0, the voices hurry from one sentence to the next. With Dialog turned off and <b>Follow the game's volume</b> unticked, there is a long wait before each sentence. Turn Dialog on and its volume above 0.</p></div>
+        <summary><h4>Why do the voices rush, or wait between sentences?</h4></summary>
+        <div class="answer"><p>Both come from <b>Dialog</b> in WoW's sound settings (Options, then Audio). With its volume at 0, the voices hurry from one sentence to the next. With Dialog off and <b>Follow the game's volume</b> unticked, there is a long wait before each sentence. Turn Dialog on and its volume above 0.</p></div>
       </details>
       <details>
-        <summary><h4>Can I stop the game's own voice acting from talking over a quest?</h4></summary>
+        <summary><h4>Can I silence the game's own voice acting?</h4></summary>
         <div class="answer"><p>Yes. Tick <b>Silence the game's NPC voices</b> in the addon's settings (<code>/qts</code>). It turns WoW's Dialog volume down to just above 0 and puts it back when you untick it. It silences all of the game's voice acting, bosses and cutscenes included.</p></div>
       </details>
       <details>
@@ -205,11 +197,7 @@
       </details>
       <details>
         <summary><h4>How do I update?</h4></summary>
-        <div class="answer"><p>The addon updates through CurseForge. For the voice engine, close WoW, then download and run the latest setup again (on Linux, the latest Linux download). It keeps the voices you have and downloads only those that changed. The addon tells you in game when your voice engine or voices are too old for it.</p></div>
-      </details>
-      <details>
-        <summary><h4>Can I stream or record the voices with OBS?</h4></summary>
-        <div class="answer"><p>Yes. The voices play from inside WoW, so OBS picks them up with the game's audio, whether you capture the game, WoW's application audio or your desktop audio.</p></div>
+        <div class="answer"><p>The addon updates through CurseForge. For the voice engine, close WoW and run the latest setup (on Linux, the latest Linux download): it downloads only the voices that changed. The addon tells you in game when your voice engine or voices are too old for it.</p></div>
       </details>
       <p class="more">Something else, a wrong voice or a name said wrong? <a href="https://github.com/androosio/quest-to-speech-engine/issues">Tell us on GitHub</a>.</p>
     </div></div>
