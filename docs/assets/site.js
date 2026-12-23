@@ -4,8 +4,8 @@ const QUESTS = {
   troll: { // caribbean_v2_male sp:3
     reader: "troll",
     title: "The Spirits Speak Up",
-    text: "Come sit with me, hunter. For years the quest givers stood here, moving their lips without a sound. Now the spirits have given us our voices back. So close your eyes, rest your feet, and let me do the reading.",
-    starts: [0.0,0.58,0.98,1.18,1.62,2.6,2.86,3.26,3.46,3.82,4.26,4.54,5.14,5.74,5.96,6.3,6.6,6.84,7.68,8.16,8.42,8.98,9.26,9.54,9.8,10.0,10.5,11.34,11.8,12.3,12.54,13.26,13.68,13.9,14.44,14.82,15.06,15.24,15.46,15.66],
+    text: "Come sit with me, hunter. For years the quest givers stood here, moving their lips without a sound. Now the spirits have given us our voices back. So close your eyes, rest your feet, and I will do the reading.",
+    starts: [0.0,0.52,0.94,1.16,1.58,2.36,2.68,3.08,3.28,3.64,4.02,4.28,4.86,5.36,5.56,5.94,6.22,6.48,7.34,7.74,7.98,8.46,8.72,8.98,9.22,9.42,9.9,10.7,11.14,11.6,11.82,12.5,12.88,13.12,13.66,13.92,14.12,14.34,14.6,14.82],
   },
   nightelf: { // american_calm_v2_female sp:4
     reader: "night elf",
