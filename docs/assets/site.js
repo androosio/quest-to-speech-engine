@@ -55,8 +55,8 @@ const QUESTS = {
 // can't make speech, so these four are recordings of the engine (1.4.0, the troll's voice again) saying this line with each name.
 // Clips are in assets/voices/names/. Change the line or a name, and its clip and starts have to be made again.
 const NAMES = {
-  'bloodfart-the-flatulent': ['Bloodfart The Flatulent', [0.0,0.48,0.84,1.06,1.66,2.2,2.36,3.32,3.66,4.08,4.3,4.86,5.22,5.38,5.58,5.8,6.02]],
   'john-warcraft': ['John Warcraft', [0.0,0.54,0.92,1.14,1.68,1.9,2.96,3.36,3.82,4.1,4.58,5.14,5.34,5.56,5.84,6.06]],
+  'zalani-swiftspear': ['Zalani Swiftspear', [0.0,0.5,0.88,1.08,1.58,2.06,3.2,3.64,4.04,4.3,4.86,5.3,5.5,5.72,5.98,6.2]],
   'thalindra-moonwhisper': ['Thalindra Moonwhisper', [0.0,0.48,0.82,1.02,1.54,2.12,3.18,3.58,4.02,4.28,4.88,5.32,5.52,5.74,6.0,6.22]],
   'morgrim-ironbrew': ['Morgrim Ironbrew', [0.0,0.52,0.9,1.1,1.7,2.14,3.24,3.6,4.04,4.26,4.88,5.22,5.38,5.58,5.8,6.02]],
 };
