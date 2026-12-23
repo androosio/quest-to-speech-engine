@@ -51,6 +51,20 @@ const QUESTS = {
   },
 };
 
+// A player's name in a line. In the game the addon puts the player's own name into the text and the engine says it; the site
+// can't make speech, so these four are recordings of the engine (1.4.0, the troll's voice again) saying this line with each name.
+// Clips are in assets/voices/names/. Change the line or a name, and its clip and starts have to be made again.
+const NAMES = {
+  'bloodfart-the-flatulent': ['Bloodfart The Flatulent', [0.0,0.5,0.84,1.06,1.76,2.3,2.46,3.5,4.14,4.36,4.84,5.46,5.74,5.88,6.14,6.34]],
+  'john-warcraft': ['John Warcraft', [0.0,0.48,0.82,1.04,1.56,1.76,2.86,3.42,3.64,4.1,4.7,4.98,5.14,5.38,5.58]],
+  'thalindra-moonwhisper': ['Thalindra Moonwhisper', [0.0,0.5,0.88,1.08,1.64,2.22,3.46,4.06,4.3,4.78,5.32,5.6,5.76,6.02,6.22]],
+  'morgrim-ironbrew': ['Morgrim Ironbrew', [0.0,0.48,0.86,1.04,1.6,2.04,3.02,3.62,3.86,4.34,4.9,5.18,5.34,5.58,5.8]],
+};
+for (const [file, [name, starts]] of Object.entries(NAMES)) {
+  QUESTS[`names/${file}`] = { reader: 'troll', title: QUESTS.troll.title, starts,
+    text: `Come sit with me, ${name}. Rest your feet, and let me do the reading.` };
+}
+
 const quest = document.getElementById('quest');
 const title = document.getElementById('quest-title');
 const text = document.getElementById('quest-text');
