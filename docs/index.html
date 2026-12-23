@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Quest To Speech: a World of Warcraft addon that reads quests aloud</title>
-<meta name="description" content="Quest givers speak their quest text and gossip in a voice for their race and sex, made on your own PC. Free, for Retail, Classic and WoW Forever, on Windows and Linux.">
+<title>Quest givers that say your name: Quest To Speech, a World of Warcraft addon that reads quests aloud</title>
+<meta name="description" content="Quest givers say your character's name. Quest To Speech is a World of Warcraft addon that reads quests aloud, in voices made live on your own PC. Free, for Retail, Classic and WoW Forever, on Windows and Linux.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Quest To Speech: a World of Warcraft addon that reads quests aloud">
-<meta property="og:description" content="Every quest giver in a voice for their race and sex. Free, for Retail, Classic and WoW Forever.">
+<meta property="og:title" content="Quest givers that say your name: Quest To Speech, a World of Warcraft addon that reads quests aloud">
+<meta property="og:description" content="Quest givers say your character's name. A World of Warcraft addon that reads quests aloud, with voices made live on your PC. Free, for Retail, Classic and WoW Forever.">
 <meta property="og:image" content="https://www.questtospeech.net/share.jpg">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="720">
@@ -39,8 +39,8 @@
   <section class="hero" aria-labelledby="hero-h">
     <div class="wrap">
       <div>
-        <h1 id="hero-h">A WoW addon that reads every quest aloud</h1>
-        <p class="lead">With Quest To Speech (QTS), quest givers speak their quest text and gossip in a voice for their race and sex, and call you by your name and class. There are over 300 voices, and named characters get their own. Free, in English, for Retail, Classic and WoW Forever on Windows and Linux.</p>
+        <h1 id="hero-h">WoW quest givers that say your name</h1>
+        <p class="lead">Quest To Speech (QTS) is a World of Warcraft addon that reads every quest aloud. Each line is made live on your PC, so quest givers call you by your name and class, in a voice matched to their race and sex. There are over 300 voices, and named characters get their own. Free, in English, for Retail, Classic and WoW Forever on Windows and Linux.</p>
         <fieldset class="who" aria-describedby="who-note">
           <legend>Pick a quest giver</legend>
           <p id="who-note">Press a button to hear a small sample of the voices.</p>
@@ -55,6 +55,16 @@
             <li><button class="race" type="button" data-voice="spirithealer" aria-pressed="false">Spirit Healer</button></li>
           </ul>
         </fieldset>
+        <fieldset class="who who--names" aria-describedby="name-note">
+          <legend>Hear it say a name</legend>
+          <p id="name-note">In the game it says your character's name. Here the troll says four we picked.</p>
+          <ul>
+            <li><button class="race" type="button" data-voice="names/john-warcraft" aria-pressed="false">John Warcraft</button></li>
+            <li><button class="race" type="button" data-voice="names/zalani-swiftspear" aria-pressed="false">Zalani Swiftspear</button></li>
+            <li><button class="race" type="button" data-voice="names/thalindra-moonwhisper" aria-pressed="false">Thalindra Moonwhisper</button></li>
+            <li><button class="race" type="button" data-voice="names/morgrim-ironbrew" aria-pressed="false">Morgrim Ironbrew</button></li>
+          </ul>
+        </fieldset>
       </div>
 
       <div class="quest" id="quest">
@@ -65,7 +75,7 @@
             <p class="quest__by">Read by the <span id="reader">troll</span>, in a voice from QTS</p>
           </div>
         </div>
-        <p class="quest__text" id="quest-text">Come sit with me, hunter. For years the quest givers stood here, moving their lips without a sound. Now the spirits have given us our voices back. So close your eyes, rest your feet, and let me do the reading.</p>
+        <p class="quest__text" id="quest-text">Come sit with me, hunter. For years the quest givers stood here, moving their lips without a sound. Now the spirits have given us our voices back. So close your eyes, rest your feet, and I will do the reading.</p>
         <h3>Objectives</h3>
         <ol class="goals">
           <li><a href="#addon"><span class="key" aria-hidden="true">1</span><svg viewBox="0 0 12 28" aria-hidden="true"><path d="M1.6 1h8.8L8.2 18H3.8z"/><circle cx="6" cy="24" r="3.2"/></svg>Install the addon</a></li>
@@ -82,6 +92,26 @@
       <h2 id="video-h">Hear it in the game</h2>
       <a class="film__frame" id="film" href="https://www.youtube.com/watch?v=C8Ks0S5hDUU"><img src="share.jpg" width="1280" height="720" loading="lazy" alt="The Lich King speaks beside his quest text, the word he is saying lit in red."><span class="btn film__play">Play the video</span></a>
     </div>
+  </section>
+
+  <section class="compare" id="compare" aria-labelledby="compare-h">
+    <div class="wrap"><div class="col">
+      <h2 id="compare-h">How is it different from Spoken?</h2>
+      <p>Spoken is a well-liked addon that also gives quests a voice. The two go about it in different ways.</p>
+      <table role="table">
+        <thead role="rowgroup">
+          <tr role="row"><td role="presentation"></td><th role="columnheader" scope="col">Quest To Speech</th><th role="columnheader" scope="col">Spoken</th></tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">How it speaks</th><td role="cell">Generates each line live on your PC</td><td role="cell">Plays pre-recorded audio</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Your character's name</th><td role="cell">Says it</td><td role="cell">Uses a stand-in such as "adventurer"</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">New quests</th><td role="cell">Voiced straight away</td><td role="cell">Need new recordings</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Works on</th><td role="cell">Retail, Classic, WoW Forever</td><td role="cell">Classic, WoW Forever</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">PC load</th><td role="cell">Uses your CPU</td><td role="cell">Very light</td></tr>
+        </tbody>
+      </table>
+      <p class="compare__after">On a slower PC, Spoken may suit you better. If you try both, turn one off or you'll hear quests twice.</p>
+    </div></div>
   </section>
 
   <section class="install" id="install" aria-labelledby="install-h">
@@ -165,13 +195,7 @@
       </details>
       <details>
         <summary><h4>Why not just use Spoken?</h4></summary>
-        <div class="answer"><p>Spoken is a good addon that plays voice lines recorded in advance. QTS makes each line on your PC when you open the quest:</p>
-            <ul>
-            <li><b>New quests just work.</b> A quest is spoken the day Blizzard adds it.</li>
-            <li><b>NPCs talk to you.</b> They say your name and your class, where a recording has to fall back on "adventurer".</li>
-            <li><b>Fixes are a line of text.</b> A word said wrong is fixed in a text file, with no audio to make and download again.</li>
-            <li><b>One download.</b> Recordings of Retail's tens of thousands of quests add up, with more after every patch. QTS downloads its voices once and they cover every quest.</li>
-            </ul>
+        <div class="answer"><p>The <a href="#compare">comparison above</a> has the main differences. One more: in QTS a word said wrong is fixed in a text file, with no audio to make and download again.</p>
             <p>Spoken and QTS both read quests, so use one of them, or each line plays twice. Spoken Players reads other players' chat, and runs happily beside QTS.</p></div>
       </details>
       <details>
@@ -199,7 +223,11 @@
         <summary><h4>How do I update?</h4></summary>
         <div class="answer"><p>The addon updates through CurseForge. For the voice engine, close WoW and run the latest setup (on Linux, the latest Linux download): it downloads only the voices that changed. The addon tells you in game when your voice engine or voices are too old for it.</p></div>
       </details>
-      <p class="more">Something else, a wrong voice or a name said wrong? <a href="https://github.com/androosio/quest-to-speech-engine/issues">Tell us on GitHub</a>.</p>
+      <div class="report" id="report">
+        <h3>Report a wrong voice or name</h3>
+        <p>Heard a name said wrong, or a voice that doesn't fit its NPC? Tell us which NPC or quest it was, and anything else that's broken.</p>
+        <div class="btns"><a class="btn btn--quiet" href="https://github.com/androosio/quest-to-speech-engine/issues">Open an issue on GitHub</a><a class="btn btn--quiet" href="https://www.curseforge.com/wow/addons/quest-to-speech-qts/comments">Comment on CurseForge</a></div>
+      </div>
     </div></div>
   </section>
 </main>
@@ -215,6 +243,7 @@
       <li><a href="https://github.com/androosio/quest-to-speech-engine">Source code</a></li>
       <li><a href="https://huggingface.co/androosio/quest-to-speech-voices">Voice models</a></li>
       <li><a href="https://www.youtube.com/watch?v=C8Ks0S5hDUU">Video</a></li>
+      <li><a href="#report">Report a wrong voice or name</a></li>
       <li><a href="https://github.com/androosio/quest-to-speech-engine/issues">Report a problem</a></li>
     </ul>
     <p class="legal">&copy; 2026 Quest To Speech. All voices are synthesised by AI (StyleTTS2, Breeze TTS), derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only; Breeze TTS 2 is licensed under the BreezeBlue Research and Non-Commercial License Agreement, Copyright &copy; 2026 RESONIA, INC. Not affiliated with Blizzard Entertainment; World of Warcraft is a trademark of Blizzard Entertainment, Inc.</p>
