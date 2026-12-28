@@ -648,6 +648,13 @@ static bool FindEndCut(const std::vector<int64_t>& ids, const int64_t* dur, size
 }
 
 static void FadeIn(float* p, size_t n) { for (size_t i = 0; i < n && i < kFadeIn; i++) p[i] *= (float)i / kFadeIn; }
+size_t TrimLead(std::vector<float>* pcm) {
+  const size_t s = SpeechStart(pcm->data(), pcm->size());
+  if (s == std::string::npos) return s;
+  pcm->erase(pcm->begin(), pcm->begin() + s);
+  FadeIn(pcm->data(), pcm->size());
+  return s;
+}
 static void FadeOut(float* p, size_t n) {
   size_t m = std::min(n, kFadeOut);
   for (size_t i = 0; i < m; i++) p[n - m + i] *= (float)(m - 1 - i) / m;

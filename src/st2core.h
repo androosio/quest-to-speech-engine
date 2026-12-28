@@ -32,6 +32,10 @@ std::string Phonemize(const std::string& utf8Text, const std::string& voice = "e
 // st2core.cpp). On an Interj model it gets the speaker's short style (<N>_short.bin) when there is one; every other line,
 // however short, uses the calm style (owner blind tests 2026-11-30: the short style is duller on real words).
 bool LoneShort(const std::string& sentence);
+// 2026-12-28: the leading silence cut from audio made without trimLead (a prefetched sentence, or one chunk of it), as
+// trimLead does: it then starts 25 ms before the first sound, faded in. Returns the samples dropped; npos, and *pcm as it
+// was, when there is no sound in it.
+size_t TrimLead(std::vector<float>* pcm);
 // 2026-12-05 (players: 'shouted lines are too tame'; ShoutBlend went 50 -> 20 on 2026-11-30 because quest text full of "!" sounded
 // like two people): the share of the shout style for a sentence. Not ending in '!': 0. A plain exclaimed sentence: base (ShoutBlend).
 // A clear shout: strong, when the sentence is 4 words or fewer ("Run!", "Get down!", "To arms!"), has an ALL-CAPS word of 2+ letters
