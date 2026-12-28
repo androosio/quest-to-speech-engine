@@ -2,6 +2,11 @@
 
 The voice engine and the voices it installs. The addon has its own changelog.
 
+## Unreleased
+
+- Books and letters: the next page now starts without a short wait. The addon prepares the next page while the one before is read, and its first sentence was made a second time when the page began.
+- When reading is stopped, the engine no longer goes on preparing the rest of the stopped line or page in the background.
+
 ## 1.4.0 (2026-12-17)
 
 - The setup and the voice engine are now signed with a certificate Windows recognises. The setup no longer adds a certificate of its own to your PC, and updating removes the one an earlier version added.

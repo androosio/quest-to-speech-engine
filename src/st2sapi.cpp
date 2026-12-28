@@ -493,6 +493,11 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
       if (auto old = g_directLast.lock()) { old->Stop(); Log("stop: direct playback cut"); }
       for (auto& w : g_directTails) if (auto t = w.lock()) t->Stop();
       g_directTails.clear();
+      // 2026-12-28: the sentences still waiting to be prefetched were the stopped line's (a book's whole next page, when
+      // the book is closed): dropped, not synthesised for nobody. The one being made is finished and kept.
+      std::deque<PrefetchCache::Job> dropped;  // freed after unlocking: a job may hold a model's last reference
+      { std::lock_guard<std::mutex> pk(g_pre.m); dropped.swap(g_pre.queue); }
+      if (!dropped.empty()) Log(Fmt("stop: %zu prefetch sentences dropped", dropped.size()));
       return S_OK;
     }
     // The model first, before parsing: also for the addon's silent "{sp:0}." preload ping, so it reloads an unloaded model.
@@ -590,9 +595,12 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         if (p.silenceMs) { push(tail.Process({}, std::vector<float>((size_t)st2::kSampleRate * p.silenceMs / 1000, 0.f), st2::kSampleRate)); continue; }
         bool trim = first && trimCode;  // {trim}: the line's first sentence; its leading silence is pure waiting
         // Prefetched? Take it, wait for it if it is being made, or take a queued job over.
+        // 2026-12-28: also for the line's first sentence ({trim}): a book's next page is prefetched whole while the page
+        // before it is read, and its first sentence used to be made a second time (0.4 s on a PC at each page). Cached
+        // audio has the model's leading silence, so that is cut here (st2::TrimLead).
         std::vector<float> cached; bool have = false;
         std::shared_ptr<PrefetchCache::Flight> fl;  // the sentence is being prefetched right now
-        if (!trim) {
+        {
           PrefetchCache::Job taken;  // declared before the lock: if it held a model's last reference, the model is freed after unlocking
           std::unique_lock<std::mutex> lk(g_pre.m);
           auto f = g_pre.flights.find(keys[pi]);
@@ -603,24 +611,37 @@ class St2Engine : public ISpTTSEngine, public ISpObjectWithToken {
         }
         if (fl) {
           // Its chunks as they come (an effect voice: all of it first, then the effect), the first not before its hold.
-          std::vector<float> all;
+          // {trim}: nothing until the first sound. The hold was planned with the leading silence played, so the first
+          // sound comes no sooner than it would have with it: the later chunks are then ready in time as planned.
+          std::vector<float> all; bool lead = trim, firstOut = true; size_t cut = 0;
           for (size_t taken = 0;;) {
             std::vector<float> c; double until = 0;
             {
               std::unique_lock<std::mutex> lk(g_pre.m);
               while (fl->chunks.size() <= taken && !fl->finished && !pl->abort) g_pre.cv.wait_for(lk, std::chrono::milliseconds(10));
               if (fl->chunks.size() <= taken) break;  // all taken, or stopped
-              c = fl->chunks[taken]; until = taken == 0 ? fl->holdUntil : 0; taken++;
+              c = fl->chunks[taken]; until = fl->holdUntil; taken++;
             }
+            if (fx.Any()) { all.insert(all.end(), c.begin(), c.end()); continue; }
+            if (lead) {
+              const size_t s = st2::TrimLead(&c);
+              if (s == std::string::npos) { cut += c.size(); continue; }  // silence so far
+              cut += s; lead = false;
+            }
+            until = firstOut ? until + cut / (double)st2::kSampleRate : 0; firstOut = false;
             for (auto& v : c) v *= p.volume;
-            if (fx.Any()) all.insert(all.end(), c.begin(), c.end());
-            else push(std::move(c), until);
+            push(std::move(c), until);
           }
-          if (fx.Any()) push(tail.Process(PieceFx(fx, p.text), all, st2::kSampleRate));
+          if (fx.Any()) {
+            if (trim) st2::TrimLead(&all);
+            for (auto& v : all) v *= p.volume;
+            push(tail.Process(PieceFx(fx, p.text), all, st2::kSampleRate));
+          }
           first = false;
           continue;
         }
         if (have) {
+          if (trim) st2::TrimLead(&cached);
           for (auto& v : cached) v *= p.volume;
           push(fx.Any() ? tail.Process(PieceFx(fx, p.text), cached, st2::kSampleRate) : std::move(cached));
           first = false;
